@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from replay.archive import Archive, half_up
 from replay.clock import ReplayClock
 from replay.price_index import MIN_REAL_PRICE, PriceIndex
+from scrapers.metar import temp_in_bucket
 
 #: Canli botun `metar_peak.MIN_ENTRY` degeri ile ayni.
 METAR_MIN_ENTRY = 0.05
@@ -182,10 +183,11 @@ class ReplayScheduler:
             won, source = self.archive.market_outcome(market["id"])
             if won is not None:
                 return won, None, source
-            fallback = self.archive.metar_final_bucket(code, day, utc_offset_hours)
-            if fallback is None:
+            final_max = self.archive.metar_final_max(code, day, utc_offset_hours)
+            if final_max is None:
                 return None, None, "yok"
-            return fallback == bucket, fallback, "metar_arsiv"
+            hit = temp_in_bucket(market.get("question"), market["threshold"], final_max)
+            return hit, half_up(final_max), "metar_arsiv"
         settle = self._settle(code, day)
         if settle is None:
             return None, None, "yok"
@@ -446,8 +448,8 @@ class ReplayScheduler:
                 placed += 1
 
     # -- METAR-peak (hybrid, canli kural) ------------------------------
-    def _range_market(self, code: str, day: str, bucket: int) -> dict | None:
-        found = self.archive.range_markets.get((code, day, bucket))
+    def _range_market(self, code: str, day: str, temp_c: float) -> dict | None:
+        found = self.archive.range_markets_at(code, day, temp_c)
         return found[0] if found else None
 
     def _db_price(self, market_id: str, t: float, not_before: float | None = None) -> float | None:
@@ -551,7 +553,7 @@ class ReplayScheduler:
                 if not confirmed or peak is None:
                     continue
                 if early_attempt:
-                    bkt = self._range_market(code, day, half_up(cur_max))
+                    bkt = self._range_market(code, day, cur_max)
                     mkt_price = self._db_price(bkt["id"], tick_ts, not_before=info_ts) if bkt else None
                     if bkt is not None and mkt_price is None:
                         continue  # bilgi sonrasi fiyat henuz yok -> sonraki tick
@@ -565,7 +567,7 @@ class ReplayScheduler:
 
                 # AKTAR: kazanan bucket disindaki acik betleri kapat
                 for pos in list(open_pos[code]):
-                    if pos["bucket"] == winner:
+                    if temp_in_bucket(pos["market"].get("question"), pos["market"]["threshold"], winner_val):
                         continue
                     px = self._exit_price(pos["market_id"], tick_ts, not_before=info_ts)
                     if px is None:
@@ -589,7 +591,7 @@ class ReplayScheduler:
                 if stale_age > stale_lims[code]:
                     continue  # bayat veri: aktar calisti, YENI bet yok
 
-                for market in self.archive.range_markets.get((code, day, winner), []):
+                for market in self.archive.range_markets_at(code, day, winner_val):
                     first_seen = market.get("first_seen_ts")
                     if first_seen is not None and first_seen > tick_ts:
                         continue

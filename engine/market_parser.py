@@ -171,10 +171,14 @@ class MarketParser:
             low_c / high_c: "between A-B°F/°C" kalibi icin alt/ust sinir (°C).
         """
         city = self._extract_city(question)
+        # 2026-12-09: eksi derece ("be -1°C" -> -1; onceden 1.0). Tire yalnizca
+        # rakamdan sonra GELMIYORSA isarettir ("88-89°F" icindeki tire ayractir).
+        question = question.replace("\u2212", "-")  # unicode eksi
+        num = r"((?<![\d.])-?\d+\.?\d*)"
 
         # ── 1) Aralik kalibi (range): "between A-B°F/°C"
         range_match = re.search(
-            r"between\s+(\d+\.?\d*)\s*[-–]\s*(\d+\.?\d*)\s*°?\s*([FfCc]?)",
+            rf"between\s+{num}\s*[-–]\s*{num}\s*°?\s*([FfCc]?)",
             question,
             re.IGNORECASE,
         )
@@ -198,10 +202,10 @@ class MarketParser:
 
         # ── 2) Acik birimli tek deger
         patterns = [
-            (r"(\d+\.?\d*)\s*°?\s*[Ff](?:ahrenheit)?", "fahrenheit"),
-            (r"(\d+\.?\d*)\s*°?\s*[Cc](?:elsius)?", "celsius"),
-            (r"(\d+\.?\d*)\s*degrees?\s*[Ff]", "fahrenheit"),
-            (r"(\d+\.?\d*)\s*degrees?\s*[Cc]", "celsius"),
+            (rf"{num}\s*°?\s*[Ff](?:ahrenheit)?", "fahrenheit"),
+            (rf"{num}\s*°?\s*[Cc](?:elsius)?", "celsius"),
+            (rf"{num}\s*degrees?\s*[Ff]", "fahrenheit"),
+            (rf"{num}\s*degrees?\s*[Cc]", "celsius"),
         ]
         for pattern, expected_unit in patterns:
             match = re.search(pattern, question)
@@ -218,12 +222,12 @@ class MarketParser:
 
         # ── 3) Birimsiz sayi kaliplari (exceed, above, below, be, over, under)
         unitless_patterns = [
-            r"exceed\s+(\d+\.?\d*)",
-            r"above\s+(\d+\.?\d*)",
-            r"below\s+(\d+\.?\d*)",
-            r"over\s+(\d+\.?\d*)",
-            r"under\s+(\d+\.?\d*)",
-            r"be\s+(\d+\.?\d*)",
+            rf"exceed\s+{num}",
+            rf"above\s+{num}",
+            rf"below\s+{num}",
+            rf"over\s+{num}",
+            rf"under\s+{num}",
+            rf"be\s+{num}",
         ]
         detected_unit = self._resolve_unit(question, city)
 

@@ -21,7 +21,7 @@ from typing import Optional
 from database.db import get_session
 from database.models import Bet, MetarObservation, Portfolio, WeatherMarket
 from config.settings import bot_config
-from scrapers.metar import polymarket_round
+from scrapers.metar import parse_temp_bucket, temp_in_bucket, unit_degree
 
 logger = logging.getLogger("SCHEDULER_METAR_PEAK")
 
@@ -98,6 +98,18 @@ def _city_lon(m) -> Optional[float]:
         except Exception:  # noqa: BLE001 — gorunum yardimcisi, botu durdurmaz
             pass
     return None
+
+
+def _in_bucket(market, temp_c: float) -> bool:
+    """`temp_c` bu marketin kovasina duser mu (Polymarket kurali, marketin KENDI biriminde)."""
+    return temp_in_bucket(market.question, market.threshold, temp_c)
+
+
+def _bucket_label(market, temp_c: float) -> str:
+    """Log etiketi: zirvenin marketin birimindeki tam derecesi ("12C", ABD'de "54F")."""
+    bucket = parse_temp_bucket(market.question)
+    unit = bucket.unit if bucket else "C"
+    return f"{unit_degree(temp_c, unit)}{unit}"
 
 
 def _avg_peak_hour(session, city_code: str, longitude: Optional[float]) -> Optional[float]:
@@ -214,9 +226,9 @@ def _metar_bets_opened_today(session, now: datetime) -> int:
     )
 
 
-def _close_wrong_bucket_bets(session, city_code: str, target_date, winning_bucket: float) -> int:
-    """Kazanan bucket belli oldugunda, o sehrin o gunu icin kazanan bucket
-    DISINDAKI tum acik betleri canli fiyattan kapatir.
+def _close_wrong_bucket_bets(session, city_code: str, target_date, peak_temp: float) -> int:
+    """Zirve (`peak_temp`, C) belli oldugunda, o sehrin o gunu icin zirvenin
+    dustugu kova DISINDAKI tum acik betleri canli fiyattan kapatir.
 
     Kullanici karari 2026-08-16 (3. adim): "T-2 oncesi actigimiz bet kazanan
     bucket'ta degilse onu kapatiyoruz". 16 Agu ornegi: 75 acik spread bet,
@@ -259,7 +271,7 @@ def _close_wrong_bucket_bets(session, city_code: str, target_date, winning_bucke
             continue
         if wm.threshold is None:
             continue
-        if polymarket_round(float(wm.threshold)) == winning_bucket:
+        if _in_bucket(wm, peak_temp):
             continue  # kazanan bucket TUTULUR
         # 2026-11-18: satis fiyati = canli CLOB BID (gercekte satilabilecek fiyat).
         # Eskiden DB yes_price (bayat olabilir, mid/last) kullaniliyordu ->
@@ -278,11 +290,11 @@ def _close_wrong_bucket_bets(session, city_code: str, target_date, winning_bucke
         if ok:
             closed += 1
             logger.info(
-                "metar_peak: KAPATILDI bet#%s %s %sC (kazanan %sC)",
+                "metar_peak: KAPATILDI bet#%s %s %sC (kazanan %s)",
                 bet.id,
                 bet.city,
                 wm.threshold,
-                winning_bucket,
+                _bucket_label(wm, peak_temp),
             )
     if closed:
         logger.info("metar_peak: %s sehirde yanlis bucket betleri kapatildi (%s)", city_code, closed)
@@ -646,11 +658,11 @@ def run_metar_peak_bets() -> int:
         # Paralele cekilen verilerle peak kontrolu + bet ac
         from utils.activity_log import log_event, update_peak_watch
 
-        last_closed: dict[tuple[str, str], int] = {}
+        last_closed: dict[tuple[str, str], float] = {}
         # 2026-08-19: aktivite akisi gurultusu duzeltildi —
         # peak_found sehir basina 1 kez, "market DB'de yok" yalnizca GERCEKTEN
         # eslesen market yoksa, bet_closed yalnizca GERCEKTEN kapatma varsa.
-        peaks_logged: dict[tuple[str, str], tuple[int, str]] = {}  # (code, day) -> (bucket, sehir)
+        peaks_logged: dict[tuple[str, str], tuple[float, str, str]] = {}  # (code, day) -> (zirve C, etiket, sehir)
         matched_markets: set[tuple[str, str]] = set()  # bucket marketi eslesen (code, day)
         watch_rows: dict[str, dict] = {}
         # 2026-08-20: bayat-METAR alarmi sehir-gun basina 1 kez (market basina
@@ -830,7 +842,7 @@ def run_metar_peak_bets() -> int:
                         and mm.target_date is not None
                         and mm.target_date.date().isoformat() == day
                         and mm.threshold is not None
-                        and polymarket_round(float(mm.threshold)) == polymarket_round(cur_max)
+                        and _in_bucket(mm, cur_max)
                     ),
                     None,
                 )
@@ -848,29 +860,29 @@ def run_metar_peak_bets() -> int:
             # degistiginde kapatma yeniden cagrilir (last_closed guard).
             cur_max = max(t for _, t in day_rows)
             winner_val = float(cur_max) if cur_max > peak else peak
-            winner_bucket = polymarket_round(winner_val)
+            winner_label = _bucket_label(m, winner_val)
             key = (m.city_code, day)
             # 2026-08-19 AKTIVITE: bulunan peak sehir basina 1 kez kaydedilir
             # (market basina loglanirsa 9 marketli sehir 9 kere yazar).
             if key not in peaks_logged:
-                peaks_logged[key] = (winner_bucket, m.city)
-                log_event("peak_found", m.city, f"peak={winner_val:.1f}C bucket={winner_bucket}C")
-            if last_closed.get(key) != winner_bucket:
-                closed = _close_wrong_bucket_bets(session, m.city_code, m.target_date, winner_bucket)
-                last_closed[key] = winner_bucket
+                peaks_logged[key] = (winner_val, winner_label, m.city)
+                log_event("peak_found", m.city, f"peak={winner_val:.1f}C bucket={winner_label}")
+            if last_closed.get(key) != winner_val:
+                closed = _close_wrong_bucket_bets(session, m.city_code, m.target_date, winner_val)
+                last_closed[key] = winner_val
                 # 2026-08-19: yalnizca GERCEKTEN kapatilan bet varsa logla
                 # (eski davranis: her dongude 0 kapatmayla da "kapatildi" yazardi).
                 if closed:
-                    log_event("bet_closed", m.city, f"yanlis bucketlar kapatildi (kazanan {winner_bucket}C)")
+                    log_event("bet_closed", m.city, f"yanlis bucketlar kapatildi (kazanan {winner_label})")
             # 2026-08-20 kullanici onayi: bayat veride aktar calisti ama
             # YENI BET ACILMAZ (Toronto dersi — bayat seriyle yanlis bucket'a
             # girmeyelim).
             if stale_skip:
                 continue
-            # half-up (2026-08-18 audit): US sehirlerinde esikler float C'dir
-            # (F'den donusturulur) — int() truncate yanlis bucket uretir;
-            # Austin 35.9C marketi bucket 36'ya karsilik gelir.
-            if polymarket_round(float(m.threshold)) != winner_bucket:
+            # 2026-12-09: esleme marketin KENDI biriminde (ABD = F araligi). Onceden
+            # F araliginin C orta noktasi yuvarlaniyordu (54-55F -> 12.5 -> 13; zirve
+            # 12.2C = 54F -> 12) ve dogru kova "market yok" sayiliyordu.
+            if not _in_bucket(m, winner_val):
                 continue  # bu market kazanan bucket degil — diger marketler denenir
             matched_markets.add(key)
             # 2026-08-21 kullanici karari: gunluk METAR-peak cap. Cap dolunca
@@ -893,50 +905,36 @@ def run_metar_peak_bets() -> int:
                 log_event(
                     "bet_opened",
                     str(m.city),
-                    f"{winner_bucket}C giris=${bet.entry_price:.3f} stake=${bet.stake_amount:.2f}",
+                    f"{winner_label} giris=${bet.entry_price:.3f} stake=${bet.stake_amount:.2f}",
                 )
         # 2026-08-19 OTOMATIK UYARI (kullanici: "bunu onleyecek/kontrol edecek
         # bir sey yap"): kilitli peak'in bucket marketi DB'de YOKSA uyar.
         # Yalnizca HICBIR market eslesmeyen (code, day) icin, sehir basina 1 kez.
-        # Ama: bucket'ta zaten ACIK metar beti varsa ya da esik baska turde
-        # (HIGH/LOW/temperature_min) mevcutsa uyari yazilmaz — bunlar tasarim
+        # Ama: bucket'ta zaten ACIK metar beti varsa ya da zirve kenar kovadaysa
+        # (HIGH/LOW: or higher / or below) uyari yazilmaz — bunlar tasarim
         # geregi atlanir, "market yok" degildir (2026-08-19 yanlis uyari fix).
-        for key, (bucket, city_name) in peaks_logged.items():
+        for key, (peak_c, label, city_name) in peaks_logged.items():
             if key in matched_markets:
                 continue
             code, day = key
-            bet_thr = [
-                r[0]
-                for r in session.query(WeatherMarket.threshold)
-                .join(Bet, Bet.market_id == WeatherMarket.id)
-                .filter(
-                    WeatherMarket.city_code == code,
-                    WeatherMarket.target_date.like(f"{day}%"),
-                    Bet.order_id.like("metar_%"),
-                    Bet.status.in_(("placed", "active")),
-                )
-                .all()
-            ]
-            if any(t is not None and polymarket_round(float(t)) == bucket for t in bet_thr):
-                continue  # bu bucket'ta bet zaten acik — eksik market yok
-            any_thr = [
-                r[0]
-                for r in session.query(WeatherMarket.threshold)
-                .filter(
-                    WeatherMarket.city_code == code,
-                    WeatherMarket.target_date.like(f"{day}%"),
-                    WeatherMarket.status == "open",
-                )
-                .all()
-            ]
-            if any(t is not None and polymarket_round(float(t)) == bucket for t in any_thr):
-                continue  # market var ama RANGE/temperature_max degil — tasarim geregi atlanir
-            logger.warning(
-                "metar_peak: KILITLI BUCKET MARKETI YOK %s %sC — Polyde yeni acildiysa bir sonraki dongude yakalanir",
-                city_name,
-                bucket,
+            day_markets = session.query(WeatherMarket.question, WeatherMarket.threshold).filter(
+                WeatherMarket.city_code == code,
+                WeatherMarket.target_date.like(f"{day}%"),
+                WeatherMarket.metric == "temperature_max",
             )
-            log_event("bet_blocked", city_name, f"bucket={bucket}C: market DB'de yok")
+            with_bet = day_markets.join(Bet, Bet.market_id == WeatherMarket.id).filter(
+                Bet.order_id.like("metar_%"), Bet.status.in_(("placed", "active"))
+            )
+            if any(temp_in_bucket(q, t, peak_c) for q, t in with_bet):
+                continue  # bu bucket'ta bet zaten acik — eksik market yok
+            if any(temp_in_bucket(q, t, peak_c) for q, t in day_markets.filter(WeatherMarket.status == "open")):
+                continue  # zirve kenar kovada (or below/higher, RANGE degil) — tasarim geregi atlanir
+            logger.warning(
+                "metar_peak: KILITLI BUCKET MARKETI YOK %s %s — Polyde yeni acildiysa bir sonraki dongude yakalanir",
+                city_name,
+                label,
+            )
+            log_event("bet_blocked", city_name, f"bucket={label}: market DB'de yok")
 
         # 2026-08-19: peak takibi durumu tek seferde yazilir (dashboard).
         if watch_rows:

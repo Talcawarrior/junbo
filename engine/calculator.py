@@ -83,7 +83,7 @@ class Calculator:
                 logger.warning(f"Market bulunamadi: {market_id}")
                 return None
 
-            if not all([market.city, market.threshold, market.target_date, market.metric]):
+            if not all([market.city, market.threshold is not None, market.target_date, market.metric]):
                 logger.warning(f"Market eksik bilgi: {market_id}")
                 return None
 

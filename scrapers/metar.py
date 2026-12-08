@@ -22,7 +22,8 @@ import ssl
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Optional
+from functools import lru_cache
+from typing import NamedTuple, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -80,6 +81,61 @@ def polymarket_round(value: float) -> int:
     -8.5'i -9 yapar (Polymarket: -8). Tek dogru formul floor(x + 0.5).
     """
     return int(math.floor(float(value) + 0.5))
+
+
+def unit_degree(temp_c: float, unit: str) -> int:
+    """Polymarket'in saydigi tam derece: F marketinde once C*9/5+32, sonra yuvarlama."""
+    return polymarket_round(temp_c * 9.0 / 5.0 + 32.0 if unit == "F" else temp_c)
+
+
+class TempBucket(NamedTuple):
+    """Marketin sicaklik kovasi, sorudaki tam derecelerle (None = o yon sinirsiz)."""
+
+    low: Optional[int]
+    high: Optional[int]
+    unit: str  # "C" | "F"
+
+    def holds(self, temp_c: float) -> bool:
+        degree = unit_degree(temp_c, self.unit)
+        return (self.low is None or degree >= self.low) and (self.high is None or degree <= self.high)
+
+
+_DEGREE = r"[-\u2212]?\d+"  # \u2212 = unicode eksi
+_BUCKET_RE = re.compile(
+    rf"\bbe\s+(?:between\s+|at\s+(?P<at>least|most)\s+)?(?P<low>{_DEGREE})\s*(?:°?\s*[CF]\s*(?=and\b|to\b))?"
+    rf"(?:(?:[-–]|and|to)\s*(?P<high>{_DEGREE})\s*)?°?\s*(?P<unit>[CF])\b"
+    r"(?:\s+or\s+(?P<edge>below|lower|higher|above))?",
+    re.IGNORECASE,
+)
+
+
+@lru_cache(maxsize=8192)
+def parse_temp_bucket(question: Optional[str]) -> Optional[TempBucket]:
+    """Sorudan kova: "be between 54-55°F", "be -1°C", "be 45°F or below". Yoksa None."""
+    m = _BUCKET_RE.search(question or "")
+    if m is None:
+        return None
+    low = int(m["low"].replace("\u2212", "-"))
+    high = int(m["high"].replace("\u2212", "-")) if m["high"] else low
+    edge = (m["edge"] or m["at"] or "").lower()
+    return TempBucket(
+        None if edge in ("below", "lower", "most") else low,
+        None if edge in ("higher", "above", "least") else high,
+        m["unit"].upper(),
+    )
+
+
+def temp_in_bucket(question: Optional[str], threshold: Optional[float], temp_c: float) -> bool:
+    """`temp_c` bu marketin kovasina duser mu? Canli bot ve replay AYNI fonksiyonu kullanir.
+
+    2026-12-09: kova sorudan, marketin KENDI biriminde okunur. Onceden DB'deki C
+    esigi (F araliginin orta noktasi) yuvarlanip zirveyle kiyaslaniyordu: ABD'de
+    temiz gunlerin %20'sinde yanlis kova ya da "market yok". Soru okunamazsa esik yedegi.
+    """
+    bucket = parse_temp_bucket(question)
+    if bucket is not None:
+        return bucket.holds(temp_c)
+    return threshold is not None and polymarket_round(threshold) == polymarket_round(temp_c)
 
 
 def _parse_metar_temp(raw_ob: str) -> Optional[float]:
@@ -240,6 +296,7 @@ _CITY_TZ: dict[str, str] = {
     "KAUS": "America/Chicago",
     "KBKF": "America/Denver",
     "KDAL": "America/Chicago",
+    "KDEN": "America/Denver",
     "KHOU": "America/Chicago",
     "KLAX": "America/Los_Angeles",
     "KLGA": "America/New_York",

@@ -191,6 +191,14 @@
     "rounding": "floor_1C_bucket",
     "evidence": "Will the highest temperature in Los Angeles be 71°F or below on August 7?"
   },
+  "KDEN": {
+    "city": "Denver",
+    "station": "KDEN",
+    "source": "aviationweather",
+    "resolution_url": "https://aviationweather.gov/api/data/metar?ids=KDEN&format=raw",
+    "rounding": "floor_1C_bucket",
+    "evidence": "2026-10-23'ten beri market resolutionSource ids=KDEN (oncesi KBKF)"
+  },
   "KBKF": {
     "city": "Denver",
     "station": "KBKF",

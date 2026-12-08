@@ -186,7 +186,8 @@ class TestCityIcaoStationFix:
             ("paris", "LFPB"),
             ("seoul", "RKSI"),
             ("taipei", "RCSS"),
-            ("denver", "KBKF"),
+            # 2026-10-23'ten beri Polymarket Denver'i KDEN ile cozuyor (oncesi KBKF)
+            ("denver", "KDEN"),
             ("houston", "KHOU"),
         ],
     )

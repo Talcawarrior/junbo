@@ -119,7 +119,8 @@ Bulunan her bug düzeltilip test edilmeli, sonra commit atılmalı.
 - Aktar: zirve asilirsa (cur_max > kilitli peak) eski bet kapatilir + yenisine acilir (zincir 22->23->24)
 - `MIN_ENTRY=0.05`, stake $3, SADECE `temperature_max` + `RANGE` (tam bucket)
 - **KARA LISTE KALDIRILDI (2026-08-21):** `METAR_PEAK_BLACKLIST` bos — TUM sehirlerde METAR-peak bet acilir (eski liste VHHH, ZGSZ, KBKF, KATL, KSEA, KSFO, NZWN %20-57 tutma oraniyla kullanici riski kabul etti; veri toplama + spread zaten devam ediyordu). Ileride tekrar kisitlamak icin set doldurulur
-- **POLYMARKET METAR KURALI (2026-11-23):** HK disi tum sehirler RUTIN METAR (SPECI sayilmaz) + RMK T grubu (onda bir) + `floor(x+0.5)` ile cozulur; tek yuvarlama `scrapers.metar.polymarket_round`. Hong Kong HKO ile cozuldugu icin `NON_METAR_RESOLUTION={"VHHH"}` -> HK'de METAR-peak YOK (bu kara liste DEGIL). Panama = MPMG
+- **POLYMARKET METAR KURALI (2026-11-23):** HK disi tum sehirler RUTIN METAR (SPECI sayilmaz) + RMK T grubu (onda bir) + `floor(x+0.5)` ile cozulur; tek yuvarlama `scrapers.metar.polymarket_round`. Hong Kong HKO ile cozuldugu icin `NON_METAR_RESOLUTION={"VHHH"}` -> HK'de METAR-peak YOK (bu kara liste DEGIL). Panama = MPMG, Denver = KDEN (2026-10-23+)
+- **KOVA ESLEMESI (2026-12-09, kullanici "Evet, duzelt"):** zirve marketin KENDI biriminde kovaya oturur: ABD'de `F = C*9/5+32` sonra `floor(F+0.5)`. Kova sorudan okunur, tek fonksiyon `scrapers.metar.temp_in_bucket` (bet secimi, aktar, replay); DB `threshold` (F araliginin C orta noktasi) ile ESLEME YAPMA. Eksi/0 derece marketleri kaydedilir; istasyon `resolutionSource` `ids=`'ten gelir (S27)
 - **ERKEN GIRIS KIYASI (2026-11-23) -> KARAR: KAPATILDI:** replay (gercek Polymarket sonucu, 17 Kas kirli gun haric) erken ACIK -$132.24 / KAPALI +$14.67; canli giris <=0.50 -$44.66, >0.50 +$11.84. Kullanici "Evet, kapat" dedi; `METAR_EARLY_ENTRY=false` (varsayilan). `EARLY_MAX_PRICE=0.50` kodda durur (bayrak acilirsa)
 - Bayat METAR (>45 dk): DERHAL yeniden cekim denenir; taze gelirse devam, gelmezse atla (aktif duzeltme)
 
@@ -336,7 +337,8 @@ Degisiklik oldugunda bu bolumu de guncelle.
   4b. **`spread_max_entry=0.30`.** Backtest en iyi config (kayan pencere + 0.30
      -> +$53,284). 0.30 ustu fiyatli esiklere girilmez. (Onceden 0.99 denenmis,
      kullanici "fiyat onemsiz" demisti; sonra veri 0.30'u gosterdi.)
-- **Son suite durumu:** 866 passed, 6 skipped, 0 failed (2026-11-26 aksam, 648 sn; odul kaydi turu duzeltmesi
+- **Son suite durumu:** 953 passed, 7 skipped, 0 failed (2026-12-09, 520 sn; kova eslemesi, +82 test_bucket_mapping; 6 test commit'lenmemis replay seceneklerinden; 7. atlama Open-Meteo 429).
+  Onceki: 866/6/0 (2026-11-26 aksam, 648 sn; odul kaydi turu duzeltmesi
   +6 test). (Onceki: 860/6/0 -- 2026-11-26, 561 sn, Polymarket odul arastirmasi +11 test;
   849/6/0 -- 2026-11-26, 615 sn, WARP saglik betigine gamma-api yoklamasi +6 test;
   843/6/0 -- 2026-11-25, README port 8093 + ALLOWED_DEAD'e yerel research betigi;

@@ -303,7 +303,7 @@ _ICAO_COORDS = {
     "EGLC": (51.5053, 0.0553),  # London City (cozum) vs EGLL Heathrow (bot)
     "LFPB": (48.9694, 2.4414),  # Paris Le Bourget (cozum) vs LFPG CDG (bot)
     "RKSI": (37.4492, 126.4510),  # Seoul Incheon (cozum) vs RKSS Gimpo (bot)
-    "KBKF": (39.7056, -104.7551),  # Denver Buckley AFB (cozum) vs KDEN (bot)
+    "KBKF": (39.7056, -104.7551),  # Denver Buckley: 22 Eki 2026'ya kadar cozum; sonrasi KDEN
     "KHOU": (29.6524, -95.2772),  # Houston Hobby (cozum) vs KIAH Bush (bot)
     "RCSS": (25.0641, 121.5502),  # Taipei Songshan (cozum) vs RCTP Taoyuan (bot)
     "MPMG": (8.9733, -79.5556),  # Panama City Albrook (cozum) vs MPTO (bot)
@@ -381,7 +381,7 @@ _CITY_ICAO_MAP = {
     "atlanta": "KATL",
     "boston": "KBOS",
     "seattle": "KSEA",
-    "denver": "KBKF",
+    "denver": "KDEN",  # 2026-10-23'ten beri cozum istasyonu (oncesi KBKF Buckley)
     "washington": "KDCA",
     "san francisco": "KSFO",
     "orlando": "KMCO",

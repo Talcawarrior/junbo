@@ -139,12 +139,12 @@ class Archive:
 
         rows = con.execute(
             "SELECT id, city_code, city, threshold, target_date, market_type, "
-            "       longitude, first_seen, raw_data "
+            "       longitude, first_seen, raw_data, question "
             "FROM weather_markets "
             "WHERE metric='temperature_max' AND threshold IS NOT NULL "
             "  AND target_date IS NOT NULL AND city_code IS NOT NULL"
         )
-        for mid, code, city, thr, tdate, mtype, lon, first_seen, raw in rows:
+        for mid, code, city, thr, tdate, mtype, lon, first_seen, raw, question in rows:
             day = str(tdate)[:10]
             if not (self.start_day <= day <= self.end_day):
                 continue
@@ -158,6 +158,7 @@ class Archive:
                 "city": city,
                 "city_code": str(code),
                 "threshold": thr_f,
+                "question": question,
                 "day": day,
                 "market_type": mtype,
                 "first_seen_ts": _utc_epoch(first_seen),
@@ -395,12 +396,28 @@ class Archive:
         seen = [s for _ts, _temp, s in self._day_obs(code, day, utc_offset_hours) if s <= t]
         return max(seen) if seen else None
 
-    def metar_final_bucket(self, code: str, day: str, utc_offset_hours: float = 0.0) -> int | None:
-        """Gunun TUM arsiv gozlemlerinden kazanan bucket (Polymarket sonucu yoksa yedek)."""
+    def metar_final_max(self, code: str, day: str, utc_offset_hours: float = 0.0) -> float | None:
+        """Gunun TUM arsiv gozlemlerinin max'i, C (Polymarket sonucu yoksa settlement yedegi)."""
         rows = self._day_obs(code, day, utc_offset_hours)
         if not rows:
             return None
-        return half_up(max(temp for _ts, temp, _seen in rows))
+        return max(temp for _ts, temp, _seen in rows)
+
+    def range_markets_at(self, code: str, day: str, temp_c: float) -> list[dict]:
+        """`temp_c`'nin dustugu RANGE marketleri — canli `_in_bucket` ile AYNI kural (2026-12-09).
+
+        `range_markets` anahtari esigin C yuvarlamasidir; ABD F araliklarinda ve isareti
+        kayip eski kayitlarda zirveyle tutmaz, bu yuzden sehir-gunun tum marketlerine bakilir.
+        """
+        from scrapers.metar import temp_in_bucket
+
+        index = getattr(self, "_range_by_day", None)
+        if index is None:
+            index = defaultdict(list)
+            for (c, d, _bucket), markets in self.range_markets.items():
+                index[(c, d)].extend(markets)
+            self._range_by_day = index
+        return [m for m in index.get((code, day), []) if temp_in_bucket(m.get("question"), m["threshold"], temp_c)]
 
     def _load_peak_hours(self) -> None:
         """Sehir -> [(yerel_gun, peak_saati)] — canli `_avg_peak_hour` girdisi.

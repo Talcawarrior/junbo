@@ -74,7 +74,7 @@ ADIM 4: ONAY PENCERESI (30 dk)
 
 ADIM 5: KILITLENME
 - 30 dk doldu + sicaklik hala peak_candidate altinda -> peak KILITLENDI
-- Kazanan bucket = round(peak_candidate)
+- Kazanan bucket = zirvenin, marketin KENDI biriminde (ABD = F) dustugu kova (2026-12-09, bolum 12.10)
 - Ornegin: peak=23.6C -> round(23.6)=24 -> "Will highest be 24C?" market'ine YES
 
 ADIM 6: BAHIS ACMA
@@ -238,6 +238,7 @@ python -m pytest tests/test_accounting.py tests/test_settler_polymarket.py tests
 
 # 6) FULL suite (push oncesi)
 python -m pytest tests/ --ignore=tests/test_betting_idempotency.py --ignore=tests/test_comprehensive.py --tb=short -q
+# 2026-12-09 (kova eslemesi) gercek: 953 passed, 7 skipped, 0 failed (520 sn; +82 test_bucket_mapping; 6 test commit'lenmemis replay seceneklerinden; 7. atlama Open-Meteo 429).
 # 2026-11-26 aksam (odul kaydi turu) gercek: 866 passed, 6 skipped, 0 failed (648 sn; +6 test_poly_rewards_recorder).
 # 2026-11-26 (odul arastirmasi) gercek: 860 passed, 6 skipped, 0 failed (561 sn; +11 test_poly_rewards_formula).
 # 2026-11-26 gercek: 849 passed, 6 skipped, 0 failed (615 sn; +6 warp_health testi: gamma-api/CloudFront yoklamasi).
@@ -343,6 +344,7 @@ Hangi dosya hangi kurali korur:
 | `tests/test_real_flow.py` | Loop'lar gercek fonksiyonlarla: scan/settle/poller; update_prices -> settle zinciri |
 | `tests/test_poly_rewards_formula.py` | Polymarket odul formulu (arastirma, 2026-11-26): belge ornegi (Q_one), max spread / min size disi emir puansiz, Q_min tek taraf kurali [0.10,0.90], rakip Q_min ust siniri (2.000 rastgele maker bolunusu), duzeltilmis mid, tick yuvarlama + sermaye; kayit raporu olcekli tamsayi cozumu; backtest kova kenarlari (tam derece yuvarlamasi, F araliklari -> C) |
 | `tests/test_poly_rewards_recorder.py` | Odul kaydi dakikalik turu (2026-11-26 aksam): basarisiz `POST /books` tur butcesini (50 sn) asmaz; son tarih yokken tum denemeler yapilir ve son denemeden sonra beklenmez; once ornek sonra yenileme, ornek turun basladigi dakikaya yazilir (yenileme 45 sn surse de); yenileme hatasi ornegi dusurmez, sonraki tur yeniden dener; bos DB'de once yenileme (110 sn butce); ornek hatasi raporlanir, son tarih temizlenir |
+| `tests/test_bucket_mapping.py` | Kova eslemesi (2026-12-09): gercek soru bicimleri (F araligi, uzun tire, eksi, sifir, kenar, "at least"), Polymarket aciklamasindaki resmi yuvarlama ornekleri, her onda bir derece TAM BIR F kovasina duser; -1/0/1 derece marketleri ayri kaydedilir, yanlis isaretli eski kayit tek taramada duzelir ve baska marketin verisiyle ezilmez (iki gelis sirasi); Denver KDEN + yaz saati; canli dongu dogru kovaya bet acar, 54F -> 55F aktar yapmaz; replay canli ile ayni kovayi secer |
 
 > **Erken kapanis mekanizmalari KALDIRILDI (2026-08-12):** `RiskConfig`, `run_risk_management`, `check_stop_loss`, `check_take_profit`, `check_trailing_stop`, `check_time_decay`, `check_early_exit`, `check_rebalance`, `check_model_reversal`, `_reopen_after_stop_loss`, `partial_tp_done` silindi. Betler yalnizca settlement'ta kapanir. Silinen testler: `test_active_risk_management.py`, `test_take_profit_comprehensive.py`, `test_risk_behavior.py`, `edge/test_sl_reopen_chain.py`, `scripts/replay_test.py`. Suite: **633 passed, 7 skipped**.
 
@@ -364,6 +366,7 @@ Hangi dosya hangi kurali korur:
 
 | Hata | Cozum |
 |---|---|
+| **METAR-peak yanlis kovaya bakiyordu: ABD F, Denver istasyonu, eksi/sifir derece (2026-12-09)** | Tepe olcumu (23 Eki-29 Kas) METAR'in resmi sonucu temiz gunde %99,5 tuttugunu, ama botun KENDI eslemesinin ABD'de %20 saptigini gosterdi. **F:** `polymarket_round(threshold) == polymarket_round(peak)` C orta noktasini kiyasliyordu (54-55F = 12.5 -> 13, zirve 12.2C = 54F -> 12). **Denver:** `_extract_resolution_icao` yalniz `.../KBKF` ve `site=` bicimini taniyordu; 2026-10-23'ten beri adres `?ids=KDEN`, kod `CITY_ICAO_MAP` yedegine (KBKF) dusuyordu. **Eksi derece:** `_extract_threshold` regex'i isareti almiyordu ("-1C" -> 1.0); kopya kontrolu (sehir, gun, esik, metrik) bu yuzden "1C" marketini atiyordu; ayni arama (session `autoflush=False`) isareti kayip satiri her taramada "1C" marketinin fiyati + raw_data'siyla eziyordu (canli 75 satirin 63'u, ilk restart sonrasi yakalandi) -> kopya icin `parse_temp_bucket` de ayni olmali. **Sifir:** `threshold == 0.0` "okunamadi" isareti olarak kullaniliyordu. COZUM: `scrapers/metar.py` `TempBucket` / `parse_temp_bucket` / `temp_in_bucket` (kova sorudan, marketin kendi biriminde; soru okunamazsa esik yedegi), `jobs/metar_peak.py` bet secimi + aktar + "market yok" uyarisi ve `replay/` ayni fonksiyonu kullanir; `_parse_market` `threshold_parsed` doner; `KDEN` `CITY_ICAO_MAP` + `_CITY_TZ` + `resolution_rules.json`'da; `api.py` / `calculator.py` 0.0 esigi eksik saymaz; "at least / at most" HIGH/LOW. Dogrulama: 158.971 gercek sorudan 9'u okunamadi (Polymarket yazim hatasi); dogru kova ABD 242/298 -> 296/298, C 985/1.018 -> 1.006/1.018; Denver KDEN 12/12, KBKF 7/14 gun |
 | **Odul kaydi her hedef yenilemesinde 1 dakika, WARP kopuklugunda fazladan 1 dakika kaybediyordu (2026-11-26 aksam)** | Canli kayit (`Junbo-RewardsRecorder`) 03:48-17:30 kapsama %96.2; kayip 31 dakikanin 27'si hedef yenileme dakikasi: eski `_sample` yenilemeyi (~15-55 sn) ornekten ONCE yapiyor, `ts` yenilemeden sonra alindigi icin ornek sonraki dakikanin etiketini aliyor, sonraki tur `INSERT OR REPLACE` ile ustune yaziyordu. 17:19'dan sonra WARP aralikli koptu (kapsama %63.8): basarisiz tur `_post_books` 6 deneme + son denemeden sonra bosuna bekleme ile ~95 sn suruyor, gorev IgnoreNew oldugu icin sonraki dakikanin tetigi de atlaniyordu (HATA satirlari tam 2 dk arayla). COZUM: `_tick` -- once ornek (etiket = turun basladigi dakika, `_BUDGET_S`=50 sn), sonra gerekiyorsa yenileme (`_REFRESH_BUDGET_S`=110 sn; 50 sn ile sinirlanan ilk elle denemede bos DB yenilemesi sigmadi -> yavas yenileme ertelenmesin, en fazla sonraki dakika atlansin); yenileme hatasi ornegi dusurmez, eski hedeflerle devam edilir. `poly_rewards_scan._retrying`: istek zaman asimi + beklemeler `_DEADLINE`'i asmaz, son denemeden sonra beklenmez (tarama betigi son tarihsiz calisir). WARP kapaliyken kaybolan dakikalar geri gelmez (S26). TEST: `tests/test_poly_rewards_recorder.py` 6 test (ag + saat sahte); elle (scratch DB, gercek API) dolu DB + yenileme 30.8 sn, bos DB 39 sn; canli 23:00 yenileme turunda dakika korundu (22:40-23:01 eksik yok); tam suite 866 passed, 6 skipped, 0 failed. |
 | **WARP saglik betigi kismi arizayi goremiyordu (2026-11-26)** | 2026-11-25 aksam WARP Cloudflare disi hedeflere ulasamadi (CloudFront/Google/Quad9: SOCKS "Host unreachable"); `scripts/warp_health.ps1` yalnizca `cdn-cgi/trace` (Cloudflare) yokladigi icin 22:34'ten sonra "OK" dedi, bot gamma-api'ye ulasamadi, `TestPolymarketProxyLive` 2 test kirildi, reconnect elle yapildi. COZUM: ikinci yoklama `Test-GammaProxy` -- adres Cloudflare DoH (1.1.1.1, proxy uzerinden; `utils/poly_dns.py` ile ayni), `curl --resolve` + socks5://. `socks5h://` KULLANILMAZ: WARP adi makine hosts sabitlemesinden cozer -> Cloudflare 421, arizada da gecerdi (2026-11-26 olcumu). Herhangi bir HTTP durumu = ulasilabilir (Polymarket hatasi reconnect ile cozulmez); en fazla 2 adres (gorev siniri PT5M, en kotu ~2 dk). `Get-ProbeFailure` iki yoklamayi birlestirir; ilk yoklama, 5 sn tekrar ve reconnect sonrasi kontrol bunu kullanir; log satiri nedeni yazar. TEST: `tests/test_warp_health_script.py` 9 passed (+6: sahte "Host unreachable" SOCKS5 proxy ile iki ariza yolu, yalniz-gamma ariza = tick basarisiz, uretimde canli gecis); kopya betik simulasyonu FAIL #1 -> FAIL #2 + RECONNECT; gercek gorev `LastTaskResult=0`; tam suite 849 passed, 6 skipped, 0 failed. |
 | **Izlenmeyen research betigi dead-code census'unu kirdi, commit durdu (2026-11-25)** | `test_no_dead_public_functions` calisma agacindaki TUM `.py` dosyalarini tarar (git'te izlenmeyenler dahil). Yerel arastirma betigi `research/bl_maliyet_backtest.py` (2026-11-24, izlenmiyor) 4 ic yardimcisi (`bucket_bounds`, `logit`, `ncdf`, `parse_outcome`) baska dosyada referans gormedigi icin pre-commit `coverage-threshold` hook'u 1 failed verdi; README port duzeltmesi (8091 -> 8093; kod, `.env`, `watchdog.py`, `service.ps1` zaten 8093) commit'lenemedi. COZUM: 4 isim `ALLOWED_DEAD`'e eklendi (`research/ou_model.py` ile ayni kural: tek basina calisan betik yardimcilari). TEST: `tests/test_latent_bugs.py` + `tests/test_replay_engine.py` 8 passed; tam suite 843 passed, 6 skipped, 0 failed. |
@@ -737,6 +740,14 @@ walk-forward gercek-status yoludur).
 - **Yuvarlama:** tam yarim YUKARI = `floor(x + 0.5)` (16.5 -> 17, -8.5 -> -8, -1.7 -> -2).
   TEK kaynak `scrapers.metar.polymarket_round`; `int(x+0.5)` veya simetrik `int(x-0.5)`
   KULLANILMAZ (negatiflerde yanlis bucket).
+- **Kova birimi (2026-12-09):** C marketinde tam C; ABD marketinde once `F = C*9/5+32`, sonra ayni
+  yuvarlama (18.3C -> 65F, -22.5C -> -8F). Kova DB `threshold`'undan (F araliginin C orta noktasi)
+  DEGIL sorudan okunur: `scrapers.metar.temp_in_bucket`. Bet secimi, aktar ve hibrit replay ayni
+  fonksiyonu kullanir; `polymarket_round(threshold)` ile esleme YAPMA.
+- **Istasyon (2026-12-09):** marketin `resolutionSource` adresi belirler (`_extract_resolution_icao`,
+  bugunku bicim `?ids=KDEN`). Denver 2026-10-23'ten beri KDEN (oncesi KBKF). Yeni istasyon `_CITY_TZ`'ye
+  de eklenir; yoksa boylam yedegi yaz saatini bilmez. HEAT runner Denver'i hala KBKF ile tahmin eder
+  (yalniz tahmin verisi, METAR-peak'i etkilemez).
 - **Istisna:** Hong Kong Hong Kong Observatory ile cozulur -> `NON_METAR_RESOLUTION`
   (HK'de METAR-peak yok). Panama MPMG (Tocumen MPTO DEGIL).
 - **Backtest:** gecmis METAR arsivi 2026-11-22 oncesi SPECI'leri de icerir; replay
@@ -1033,6 +1044,18 @@ Bir ariza ile karsilasildiginda once buraya bak, sonra gerekirse kod kanitlarini
   `Get-ScheduledTaskInfo Junbo-RewardsRecorder` (LastTaskResult 0 = son tur temiz, 1 = hata satiri log'da).
 - **Eski hata (duzeltildi, bolum 5):** yenileme ornekten once calisinca her yenilemede 1 dakika bos kaliyordu;
   basarisiz tur ~95 sn surup sonraki dakikanin tetigini de yakiyordu.
+
+### S27. "bucket=..: market DB'de yok" ya da bir sehirde surekli yanlis kova (2026-12-09)
+
+- **Belirti:** zirve kilitli ama aktivite akisinda "market DB'de yok"; ya da METAR dogru gorundugu halde bir
+  sehrin METAR-peak betleri surekli yanlis kovada.
+- **Neden (yasananlar):** Polymarket bicim degistirdi, ayristirici sessizce eski varsayimda kaldi: cozum adresi
+  `.../KBKF` -> `?ids=KDEN` (Denver 47 gun yanlis istasyon), eksi/sifir derece sorulari, ABD F araliklari.
+- **Kontrol:** (1) acik marketlerde `resolutionSource` icindeki `ids=` ile `city_code` ayni mi; (2)
+  `parse_temp_bucket(question)` None donen soru var mi; (3) ayni sehir-gunun marketleri kesintisiz mi
+  (.., -1, 0, 1, ..); (4) satirin `raw_data` icindeki `id` kendi `id`'si mi (degilse baska marketle ezilmis).
+- **Cozum:** yeni bicimi once gercek soru/adres metniyle `tests/test_bucket_mapping.py`'ye ekle, sonra
+  `scrapers/metar.py::_BUCKET_RE` ya da `scrapers/polymarket.py::_extract_resolution_icao`'yu guncelle.
 
 ---
 

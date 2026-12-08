@@ -12,6 +12,7 @@ from database.db import get_session
 from database.models import WeatherMarket
 from engine.market_parser import MarketParser
 from scrapers.async_client import AsyncHttpClient
+from scrapers.metar import parse_temp_bucket
 from utils.retry import retry
 
 UTC = timezone.utc
@@ -421,6 +422,7 @@ class PolymarketScraper:
             "city": city_name,
             "target_date": target_date,
             "threshold": threshold,
+            "threshold_parsed": threshold_result is not None,
             "threshold_unit": threshold_unit,
             "threshold_low": threshold_low,
             "threshold_high": threshold_high,
@@ -463,14 +465,16 @@ class PolymarketScraper:
                             (parsed.get("question") or "")[:80],
                         )
 
-                    # Skip markets with missing target_date or zero threshold
+                    # Skip markets with missing target_date or unparsed threshold
                     if parsed["target_date"] is None:
                         logger.warning(f"Skipping market {parsed['id']}: no target_date parsed")
                         continue
-                    threshold_c = parsed["threshold"]
-                    if threshold_c == 0.0:
-                        logger.warning(f"Skipping market {parsed['id']}: threshold is 0.0")
+                    # 2026-12-09: 0.0 GERCEK bir esiktir ("be 0°C"); onceden "okunamadi"
+                    # isareti sanilip 0°C marketleri hic kaydedilmiyordu.
+                    if not parsed["threshold_parsed"]:
+                        logger.warning(f"Skipping market {parsed['id']}: no threshold parsed")
                         continue
+                    threshold_c = parsed["threshold"]
                     # Sanity guard: Celsius deger -40..55 araliginda degilse atla
                     if threshold_c < -40 or threshold_c > 55:
                         logger.warning(
@@ -518,6 +522,11 @@ class PolymarketScraper:
                             ex_str = str(existing.target_date)[:10] if existing.target_date else ""
                             if ex_str != _td_str:
                                 existing = None
+                        # 2026-12-09: ayni esik ayni market DEMEK DEGIL. Isareti kayip eski
+                        # "-1°C" satiri (threshold=1.0) her taramada "1°C" marketinin fiyati ve
+                        # raw_data'siyla eziliyordu; kopya, sorudaki kova da ayniysa kopyadir.
+                        if existing and parse_temp_bucket(existing.question) != parse_temp_bucket(parsed["question"]):
+                            existing = None
 
                     if existing:
                         existing.yes_price = parsed["yes_price"]
@@ -674,6 +683,12 @@ class PolymarketScraper:
         try:
             rs = raw.get("resolutionSource") or raw.get("resolution_source") or ""
             if rs:
+                # 2026-10-23'ten beri ".../api/data/metar?ids=KDEN&..."; onceki bicim
+                # ".../timeseries?site=KBKF", daha once ".../aurora/KBKF". Yeni bicim
+                # taninmadigi icin Denver eski istasyonda (KBKF) kalmisti (2026-12-09).
+                q = re.search(r"[?&](?:ids|site)=([A-Za-z]{4})\b", str(rs))
+                if q:
+                    return q.group(1).upper()
                 parts = str(rs).rstrip("/").split("/")
                 last = parts[-1] if parts else ""
                 if len(last) == 4 and last.isalpha() and last.isupper():
@@ -688,8 +703,9 @@ class PolymarketScraper:
 
     def _determine_market_type(self, question: str) -> str:
         question_lower = question.lower()
-        if "above" in question_lower or "higher" in question_lower or "over" in question_lower:
+        # 2026-12-09: "be at least 54°F" acik ucludur, tam kova (RANGE) DEGIL (NYC 16 Kas).
+        if any(w in question_lower for w in ("above", "higher", "over", "at least")):
             return "HIGH"
-        if "below" in question_lower or "lower" in question_lower or "under" in question_lower:
+        if any(w in question_lower for w in ("below", "lower", "under", "at most")):
             return "LOW"
         return "RANGE"

@@ -174,17 +174,16 @@ class TestEsikHalfUp:
         assert int(37.0 + 0.5) == 37
 
     def test_metar_peak_karsilastirma_half_up(self):
-        """jobs/metar_peak.py market eslemesi half-up kullanir (kod yapisi)."""
+        """jobs/metar_peak.py eslemesi tek kuraldan gecer: scrapers.metar.temp_in_bucket (kod yapisi)."""
         import inspect
 
         import jobs.metar_peak as mp
 
         src = inspect.getsource(mp.run_metar_peak_bets)
-        # 2026-11-22: tek kaynak scrapers.metar.polymarket_round (floor(x+0.5));
-        # int(x+0.5) negatif esiklerde yanlisti (-2 -> -1).
-        assert "polymarket_round(float(m.threshold))" in src, "esik eslemesi half-up olmali"
-        assert "int(float(m.threshold))" not in src, "truncate esleme kalmamali"
-        assert "int(float(m.threshold) + 0.5)" not in src, "eski int(x+0.5) kalmamali"
+        # 2026-12-09: kova marketin KENDI biriminde (ABD = F) okunur; C esigini
+        # yuvarlamak ABD'de yanlis kova veriyordu (davranis: test_bucket_mapping.py).
+        assert "if not _in_bucket(m, winner_val)" in src, "esleme marketin kovasindan olmali"
+        assert "float(m.threshold)" not in src, "C esigiyle esleme kalmamali"
 
 
 class TestPaperMode:

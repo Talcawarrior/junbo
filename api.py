@@ -307,7 +307,7 @@ def get_status():
                     "opened_at": bet.placed_at.isoformat() + "Z" if bet.placed_at else None,
                     "market_id": bet.market_id,
                     "market_type": wm.market_type if wm else None,
-                    "threshold": float(wm.threshold) if wm and wm.threshold else None,
+                    "threshold": float(wm.threshold) if wm and wm.threshold is not None else None,
                     "question": wm.question if wm else None,
                     "metric": wm.metric if wm else None,
                 }
@@ -802,8 +802,8 @@ def get_signals():
                     "resolution_date": res_date.isoformat() if res_date else None,
                     "status": bet.status,
                     "market_type": market.market_type if market else None,
-                    "threshold": float(market.threshold) if market and market.threshold else None,
-                    "strike_temp": float(market.threshold) if market and market.threshold else None,
+                    "threshold": float(market.threshold) if market and market.threshold is not None else None,
+                    "strike_temp": float(market.threshold) if market and market.threshold is not None else None,
                     "question": market.question if market else None,
                     "metric": market.metric if market else None,
                 }
@@ -884,7 +884,7 @@ def get_city_bets():
             bet_details = []
             for b in bets:
                 market = db.query(WeatherMarket).filter(WeatherMarket.id == b.market_id).first()
-                threshold = int(market.threshold) if market and market.threshold else None
+                threshold = int(market.threshold) if market and market.threshold is not None else None
                 bet_details.append(
                     {
                         "id": b.id,
@@ -1030,7 +1030,7 @@ def get_history():
                 {
                     "id": bet.id,
                     "city": bet.city,
-                    "strike_temp": float(bet.strike_temp) if bet.strike_temp else None,
+                    "strike_temp": float(bet.strike_temp) if bet.strike_temp is not None else None,
                     "outcome": bet.side or "YES",
                     "entry_price": bet.price,
                     "stake_amount": stake,
