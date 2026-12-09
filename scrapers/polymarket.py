@@ -542,12 +542,14 @@ class PolymarketScraper:
                         existing.city_code = parsed["city_code"]
                         existing.latitude = parsed["latitude"]
                         existing.longitude = parsed["longitude"]
-                        existing.status = status
                         existing.threshold_low = parsed.get("threshold_low")
                         existing.threshold_high = parsed.get("threshold_high")
                         # Never resurrect a settled/expired market: keep its
                         # terminal status so the bot does not re-bet or
                         # re-settle it. Open/no_coords markets keep tracking.
+                        # 2026-12-09: eskiden yukarida duran kosulsuz `existing.status = status`
+                        # satiri (2026-07-14) bu korumayi hic calistirmiyordu; sonuclanan
+                        # marketler her taramada 'open', sonra 'expired' oluyordu.
                         if existing.status not in _TERMINAL_MARKET_STATUSES:
                             existing.status = status
                     else:
