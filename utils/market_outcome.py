@@ -14,6 +14,21 @@ import logging
 
 logger = logging.getLogger("UTILS_MARKET_OUTCOME")
 
+# Polymarket resmi cozum durumu alanlari. 2026-12-03 marketlerinden beri (1-2 Aralik
+# karisik gecis) cozulen marketler ``umaResolutionStatus`` GONDERMIYOR; ayni bilgi
+# ``resolutionStatus`` alaninda ("active" -> "resolved"). Eski marketler eski alanla
+# gelmeye devam ediyor -> ikisi de kabul edilir. (2026-12-09: yalniz eski alana
+# bakildigi icin 1 Aralik'tan beri hicbir bet sonuclanmamisti.)
+RESOLUTION_STATUS_FIELDS = ("umaResolutionStatus", "resolutionStatus")
+
+
+def resolution_status_resolved(data: dict) -> bool:
+    """Gamma market sozlugunde resmi cozum alanlarindan biri ``"resolved"`` mi?
+
+    ``closed`` sartini KONTROL ETMEZ; settler ve ``market_is_resolved`` onu ayrica arar.
+    """
+    return any(data.get(field) == "resolved" for field in RESOLUTION_STATUS_FIELDS)
+
 
 def parse_resolved_outcome(raw_data: str | None) -> bool | None:
     """Polymarket marketinin GERCEK sonucunu dondurur.
@@ -24,8 +39,9 @@ def parse_resolved_outcome(raw_data: str | None) -> bool | None:
       None  -> market resolved degil / veri bozuk
 
     outcomePrices hem JSON string (``'["1","0"]'``) hem list (``["1","0"]``)
-    olabilir; ikisi de dogru parse edilir. Yalnizca ``umaResolutionStatus ==
-    "resolved"`` olanlar sonuc olarak kabul edilir (Polymarket resmi cozum).
+    olabilir; ikisi de dogru parse edilir. Yalnizca resmi cozum alani
+    (``umaResolutionStatus`` ya da 2026-12-03+ ``resolutionStatus``) ``"resolved"``
+    olanlar sonuc olarak kabul edilir.
     """
     if not raw_data:
         return None
@@ -36,8 +52,7 @@ def parse_resolved_outcome(raw_data: str | None) -> bool | None:
     if not isinstance(raw, dict):
         return None
 
-    uma = raw.get("umaResolutionStatus")
-    if uma != "resolved":
+    if not resolution_status_resolved(raw):
         return None
 
     prices = raw.get("outcomePrices")
@@ -56,11 +71,13 @@ def parse_resolved_outcome(raw_data: str | None) -> bool | None:
 
 
 def market_is_resolved(raw_data: str | None) -> bool:
-    """raw_data icin Polymarket resmi cozum yapilmis mi?"""
+    """raw_data icin Polymarket resmi cozum yapilmis mi? (``closed`` + cozum alani)"""
     if not raw_data:
         return False
     try:
         raw = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
     except (json.JSONDecodeError, TypeError):
         return False
-    return bool(raw) and raw.get("umaResolutionStatus") == "resolved" and bool(raw.get("closed"))
+    if not isinstance(raw, dict):
+        return False
+    return resolution_status_resolved(raw) and bool(raw.get("closed"))

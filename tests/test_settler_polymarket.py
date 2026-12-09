@@ -142,16 +142,24 @@ def _setup_market_with_bets(
     return market, bet_yes, bet_no, pf
 
 
-def _gamma_mock(closed=True, status="resolved", outcome_prices=None, end_date="2026-01-01T00:00:00Z"):
+def _gamma_mock(
+    closed=True,
+    status="resolved",
+    outcome_prices=None,
+    end_date="2026-01-01T00:00:00Z",
+    status_field="umaResolutionStatus",
+):
     """Build a MagicMock that mimics the Gamma API response for a resolved market.
 
     ``outcome_prices=None`` means the market has NO outcomePrices yet
     (not-yet-resolved) — it is NOT silently replaced with a winner.
+    ``status_field``: 2026-12-03'ten beri Polymarket cozumu ``resolutionStatus``
+    alaninda verir (``umaResolutionStatus`` hic gelmez); eski marketler eski alanla.
     """
     mock = MagicMock()
     mock.json.return_value = {
         "closed": closed,
-        "umaResolutionStatus": status,
+        status_field: status,
         "outcomePrices": outcome_prices,
         "endDate": end_date,
     }
@@ -445,6 +453,97 @@ class TestSettlementPolymarket:
 
                 assert b_yes.realized_pnl == win_pnl
                 assert b_no.realized_pnl == loss_pnl
+        finally:
+            _clean()
+
+    # ── 2026-12-09: yeni cozum alani (resolutionStatus) ─────────────────────
+
+    def test_resolved_new_status_field(self):
+        """2026-12-09 regresyonu: 3 Aralik marketlerinden beri Gamma cozumu
+        ``resolutionStatus: "resolved"`` ile verir, ``umaResolutionStatus`` hic
+        gelmez. Yalniz eski alana bakan settler 1 Aralik'tan beri hicbir beti
+        sonuclandirmiyordu (11 bet ``placed`` kaldi)."""
+        _setup_market_with_bets(yes_price=0.35, stake=10.0)
+        try:
+            with patch("executor.settler.requests.get") as mock_get:
+                # Gamma outcomePrices'i JSON string olarak gonderir.
+                mock_get.return_value = _gamma_mock(outcome_prices='["1", "0"]', status_field="resolutionStatus")
+                from executor.settler import SettlementEngine
+
+                results = SettlementEngine().settle_all()
+                assert results["win"] == 1
+                assert results["loss"] == 1
+                assert results["pending"] == 0
+
+            with get_session() as session:
+                b_yes = session.query(Bet).filter(Bet.market_id == "test-poly-001", Bet.side == "YES").first()
+                b_no = session.query(Bet).filter(Bet.market_id == "test-poly-001", Bet.side == "NO").first()
+                assert b_yes.status == "won"
+                assert b_no.status == "lost"
+                assert b_yes.realized_pnl == round(10.0 / 0.35 - 10.0, 2)
+                assert b_no.realized_pnl == -10.0
+
+                mkt = session.query(WeatherMarket).filter(WeatherMarket.id == "test-poly-001").first()
+                assert mkt.status == "settled_win"
+                rd = json.loads(mkt.raw_data)
+                assert rd["outcome"] == "YES"
+                assert rd["resolutionStatus"] == "resolved"
+                # Replay/analizler sonucu bu raw_data'dan okur: yeni alanla da okunmali.
+                from utils.market_outcome import market_is_resolved, parse_resolved_outcome
+
+                assert parse_resolved_outcome(mkt.raw_data) is True
+                assert market_is_resolved(mkt.raw_data) is True
+        finally:
+            _clean()
+
+    def test_new_status_field_active_is_pending(self):
+        """Canli market: ``resolutionStatus: "active"``, closed=false -> bekler."""
+        _setup_market_with_bets()
+        try:
+            with patch("executor.settler.requests.get") as mock_get:
+                mock_get.return_value = _gamma_mock(
+                    closed=False,
+                    status="active",
+                    outcome_prices='["0.0005", "0.9995"]',
+                    status_field="resolutionStatus",
+                )
+                from executor.settler import SettlementEngine
+
+                results = SettlementEngine().settle_all()
+                assert results["pending"] == 1
+                assert results["win"] == 0
+                assert results["loss"] == 0
+
+            with get_session() as session:
+                for b in session.query(Bet).filter(Bet.market_id == "test-poly-001").all():
+                    assert b.status == "placed"
+                mkt = session.query(WeatherMarket).filter(WeatherMarket.id == "test-poly-001").first()
+                assert mkt.status == "bet_placed"
+                assert mkt.raw_data is None
+        finally:
+            _clean()
+
+    def test_new_status_field_requires_closed(self):
+        """``closed`` sarti korunur: alan "resolved" olsa da closed=false ise bekler."""
+        _setup_market_with_bets()
+        try:
+            with patch("executor.settler.requests.get") as mock_get:
+                mock_get.return_value = _gamma_mock(
+                    closed=False,
+                    status="resolved",
+                    outcome_prices='["1", "0"]',
+                    status_field="resolutionStatus",
+                )
+                from executor.settler import SettlementEngine
+
+                results = SettlementEngine().settle_all()
+                assert results["pending"] == 1
+                assert results["win"] == 0
+                assert results["loss"] == 0
+
+            with get_session() as session:
+                for b in session.query(Bet).filter(Bet.market_id == "test-poly-001").all():
+                    assert b.status == "placed"
         finally:
             _clean()
 

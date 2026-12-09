@@ -16,6 +16,7 @@ from database.models import OPEN_BET_STATUSES, Bet, Portfolio, WeatherMarket
 from engine.strategy import RiskManager
 from utils.db_paths import get_data_dir
 from utils.formulas import portfolio_total_value, settlement_payout, settlement_pnl
+from utils.market_outcome import resolution_status_resolved
 
 logger = logging.getLogger("EXECUTOR_SETTLER")
 
@@ -30,7 +31,8 @@ class SettlementEngine:
 
     Market resolution is fetched from the Gamma API (the same source the
     Polymarket UI uses).  Bets are settled only when the API indicates
-    ``closed == true``, ``umaResolutionStatus == "resolved"``, and valid
+    ``closed == true``, ``umaResolutionStatus == "resolved"`` (2026-12-03+
+    marketlerde ``resolutionStatus == "resolved"``), and valid
     ``outcomePrices`` are available.
     """
 
@@ -322,17 +324,21 @@ class SettlementEngine:
         Returns ``"YES"``, ``"NO"``, or ``None`` if not yet resolved.
 
         Only settles when Polymarket has OFFICIALLY resolved the market:
-        ``closed == true`` AND ``umaResolutionStatus == "resolved"``.
+        ``closed == true`` AND the resolution status field is ``"resolved"``.
+        2026-12-09: 3 Aralik marketlerinden beri Gamma ``umaResolutionStatus``
+        gondermiyor, cozum ``resolutionStatus`` alaninda; yalniz eski alana
+        bakildigi icin 1 Aralik'tan beri hicbir bet sonuclanmamisti. Iki alan da
+        kabul edilir (``utils.market_outcome.resolution_status_resolved``).
 
         Price-based settlement (outcomePrices >= 0.98) is DISABLED —
         the market price reaching 0.98 does not mean the event is resolved.
-        We wait for UMA's official resolution to avoid premature settlement.
+        We wait for the official resolution to avoid premature settlement.
         """
         data = self._call_gamma_api(market)
         if data is None:
             return None
 
-        officially_resolved = bool(data.get("closed")) and data.get("umaResolutionStatus") == "resolved"
+        officially_resolved = bool(data.get("closed")) and resolution_status_resolved(data)
         if not officially_resolved:
             return None
 
@@ -369,6 +375,7 @@ class SettlementEngine:
                 "outcome": outcome,
                 "outcomePrices": prices,
                 "umaResolutionStatus": data.get("umaResolutionStatus"),
+                "resolutionStatus": data.get("resolutionStatus"),
                 "closed": data.get("closed"),
                 "settled_at": datetime.now(timezone.utc).isoformat(),
             }

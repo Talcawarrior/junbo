@@ -337,7 +337,9 @@ Degisiklik oldugunda bu bolumu de guncelle.
   4b. **`spread_max_entry=0.30`.** Backtest en iyi config (kayan pencere + 0.30
      -> +$53,284). 0.30 ustu fiyatli esiklere girilmez. (Onceden 0.99 denenmis,
      kullanici "fiyat onemsiz" demisti; sonra veri 0.30'u gosterdi.)
-- **Son suite durumu:** 953 passed, 7 skipped, 0 failed (2026-12-09, 520 sn; kova eslemesi, +82 test_bucket_mapping; 6 test commit'lenmemis replay seceneklerinden; 7. atlama Open-Meteo 429).
+- **SONUC ALANI (2026-12-09, kullanici "Evet, duzelt"):** Polymarket resmi cozumu = `closed=true` + (`umaResolutionStatus` YA DA 3 Aralik+ `resolutionStatus`) == "resolved"; tek kural `utils.market_outcome.resolution_status_resolved` (settler + replay + analizler). Yalniz eski alana bakilinca 1-9 Aralik arasi hicbir bet sonuclanmadi (GELISTIRICI_NOTLARI S28). Fiyat-tabanli settlement YOK.
+- **Son suite durumu:** 966 passed, 6 skipped, 0 failed (2026-12-09, 692 sn; sonuclandirma alani, +12 test: test_market_outcome +9, test_settler_polymarket +3; 6 test commit'lenmemis replay seceneklerinden; onceki 7. atlama (Open-Meteo 429) bu kez gecti).
+  Onceki: 953/7/0 (2026-12-09, 520 sn; kova eslemesi, +82 test_bucket_mapping; 6 test commit'lenmemis replay seceneklerinden; 7. atlama Open-Meteo 429).
   Onceki: 866/6/0 (2026-11-26 aksam, 648 sn; odul kaydi turu duzeltmesi
   +6 test). (Onceki: 860/6/0 -- 2026-11-26, 561 sn, Polymarket odul arastirmasi +11 test;
   849/6/0 -- 2026-11-26, 615 sn, WARP saglik betigine gamma-api yoklamasi +6 test;
