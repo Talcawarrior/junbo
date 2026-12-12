@@ -33,9 +33,11 @@ for c, code in cur.fetchall():
 
 # resolved marketler + gercek outcome (code, day, thr) -> yes_won
 markets = {}
+# 2026-12-12: settled_win/settled_loss da biten markettir (S29); 2026-12-09'a kadar
+# tarama hatasi yuzunden hepsi 'expired' gorunuyordu.
 for r in cur.execute(
     "SELECT city_code, metric, threshold, target_date, raw_data FROM weather_markets "
-    "WHERE status='expired' AND raw_data IS NOT NULL"
+    "WHERE status IN ('expired', 'settled_win', 'settled_loss') AND raw_data IS NOT NULL"
 ).fetchall():
     code, metric, thr, tdate, raw = r
     day = str(tdate)[:10] if tdate else None

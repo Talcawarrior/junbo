@@ -81,9 +81,11 @@ def main() -> int:
         keep = {c for c, _ in sorted(city_bias.items(), key=lambda kv: kv[1])[: args.bias_top]}
 
     markets = {}
+    # 2026-12-12 (iki sorgu): settled_win/settled_loss da biten markettir (S29); 2026-12-09'a
+    # kadar tarama hatasi yuzunden hepsi 'expired' gorunuyordu.
     for r in cur.execute(
         "SELECT city_code, metric, threshold, target_date, raw_data "
-        "FROM weather_markets WHERE status='expired' AND raw_data IS NOT NULL"
+        "FROM weather_markets WHERE status IN ('expired', 'settled_win', 'settled_loss') AND raw_data IS NOT NULL"
     ).fetchall():
         code, metric, thr, tdate, raw = r
         day = str(tdate)[:10] if tdate else None
@@ -100,7 +102,7 @@ def main() -> int:
     for r in cur.execute(
         "SELECT wm.city_code, wm.metric, wm.threshold, wm.target_date, s.yes_price, s.snapshot_time "
         "FROM market_snapshots s JOIN weather_markets wm ON s.market_id=wm.id "
-        "WHERE wm.status='expired' ORDER BY s.snapshot_time ASC"
+        "WHERE wm.status IN ('expired', 'settled_win', 'settled_loss') ORDER BY s.snapshot_time ASC"
     ).fetchall():
         code, metric, thr, tdate, yp, stime = r
         day = str(tdate)[:10] if tdate else None

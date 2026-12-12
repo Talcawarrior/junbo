@@ -620,6 +620,10 @@ ALLOWED_DEAD = {
     "logit",
     "ncdf",
     "parse_outcome",
+    # 2026-12-12: scripts/fix_settled_market_status.py - tek seferlik market durumu onarimi CLI'si;
+    # yardimcilarini ayni dosyadaki main() ve tests/test_fix_settled_market_status.py cagirir.
+    "plan_repairs",
+    "apply_repairs",
 }
 
 
