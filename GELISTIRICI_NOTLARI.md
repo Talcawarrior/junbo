@@ -238,6 +238,7 @@ python -m pytest tests/test_accounting.py tests/test_settler_polymarket.py tests
 
 # 6) FULL suite (push oncesi)
 python -m pytest tests/ --ignore=tests/test_betting_idempotency.py --ignore=tests/test_comprehensive.py --tb=short -q
+# 2026-12-12 (fikir avi) gercek: 1043 passed, 6 skipped, 0 failed (522 sn; +67 test test_fikir_*; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-12 (eski market durumu onarimi) gercek: 976 passed, 6 skipped, 0 failed (660 sn; +5 test test_fix_settled_market_status; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-09 (tarama durum korumasi) gercek: 971 passed, 6 skipped, 0 failed (687 sn; +5 test test_scraper_terminal_status; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-09 (sonuclandirma alani) gercek: 966 passed, 6 skipped, 0 failed (692 sn; +12 test: test_market_outcome +9, test_settler_polymarket +3; 6 test commit'lenmemis replay seceneklerinden; onceki 7. atlama (Open-Meteo 429) bu kez gecti).
@@ -351,6 +352,7 @@ Hangi dosya hangi kurali korur:
 | `tests/test_market_outcome.py`, `tests/test_settler_polymarket.py` | Resmi cozum (2026-12-09): eski `umaResolutionStatus` ve 3 Aralik+ `resolutionStatus` ikisi de "resolved" sayilir (gercek Gamma yanit bicimi); `"active"`, diger degerler ve `closed=false` bekler; settler yeni alanla beti sonuclandirir, yazdigi `raw_data` replay icin okunur; sozluk olmayan JSON hata firlatmaz |
 | `tests/test_scraper_terminal_status.py` | Tarama (`fetch_and_save`) `settled_win` / `settled_loss` / `expired` durumunu ezmez, fiyati yine tazeler; `open` / `no_coords` marketler `open` izlenir; test kendi satirini siler (ayni sehir/kova/gunu kullanan `test_bucket_mapping` marketi kopya sanilmasin) |
 | `tests/test_fix_settled_market_status.py` | Eski durum onarimi (2026-12-12): settler kurali (YES/NO x won/lost); celiskili bet, betle celisen resmi sonuc ve `expired` disi durum atlanir; yalniz rotation (`closed`) betli ve betsiz market aday degil; `--apply` once yedek JSON, plan sonrasi durumu degisen satir ezilmez; dry-run DB'ye yazmaz |
+| `tests/test_fikir_*.py` | Fikir avi (2026-12-12): kaynak ayristiricilari ve tarih suzgeci (ag yok), link kimligi (X/twitter, izleme parametresi), kendi depomuz atlanir, Reddit anahtarsizsa atlanir; kutu (tekrar, esik, hata pencereyi ilerletmez, kart bir kez kapanir); kapi (istikrarli kar gecer; az islem, tek sehir, tek gun, ikinci yari zarari, gurultu, tabani yenemeyen `yerine` kalir; deterministik); veri (salt okunur baglanti, karar anindan SONRAKI dolum, o ana kadar sisteme dusmus METAR/tahmin, kirli gun, canli PnL formulu, canli METAR tabani); alan bekcisi (umaResolutionStatus -> resolutionStatus tekrari yakalanir); komut satiri akisi ve `deneme.py` sablonunun her kart metninde derlenmesi |
 
 > **Erken kapanis mekanizmalari KALDIRILDI (2026-08-12):** `RiskConfig`, `run_risk_management`, `check_stop_loss`, `check_take_profit`, `check_trailing_stop`, `check_time_decay`, `check_early_exit`, `check_rebalance`, `check_model_reversal`, `_reopen_after_stop_loss`, `partial_tp_done` silindi. Betler yalnizca settlement'ta kapanir. Silinen testler: `test_active_risk_management.py`, `test_take_profit_comprehensive.py`, `test_risk_behavior.py`, `edge/test_sl_reopen_chain.py`, `scripts/replay_test.py`. Suite: **633 passed, 7 skipped**.
 
@@ -562,6 +564,9 @@ python db_backup.py --restore  # son yedegi geri al
 | `executor/settler.py` | `settle_all` > `closed && resolved` (`umaResolutionStatus` ya da 2026-12-03+ `resolutionStatus`: `utils.market_outcome.resolution_status_resolved`) |
 | `jobs/snapshot_job.py` | 30dk snapshot; bucket dedup; bugfix (2026-08-08) |
 | `scripts/data_watchdog.py` | self-healing veri toplama (6dk task) |
+| `fikir/calistir.py` | fikir avi komut satiri: `topla`, `yeni`, `red`, `kart`, `ekle`, `kartlar`, `sonuc`, `test-edilemez`, `haftalik`, `durum`; zamanlanmis gorev talimati `fikir/GOREV.md` |
+| `fikir/kapi.py` | `ESIKLER` + `degerlendir` (karar kapisi, 12.11) |
+| `fikir/veri.py` | kart testleri icin salt okunur, zaman-guvenli veri (`ilk_fiyat`, `metar`, `tahminler`, `islem_pnl`, `canli_metar_gunluk`) |
 | `tests/test_latent_bugs.py` | `ALLOWED_DEAD`, `REQUIRED_REACHABLE_MODULES`, no-mojibake |
 
 ---
@@ -769,6 +774,22 @@ walk-forward gercek-status yoludur).
 - **Backtest:** gecmis METAR arsivi 2026-11-22 oncesi SPECI'leri de icerir; replay
   karsilastirmalarinda iki senaryo ayni veriyi gordugu icin kiyas adildir ama mutlak
   sonuc kurala gore hafif sapabilir.
+
+### 12.11 Fikir avi kurallari (2026-12-12)
+
+- **Amac:** dis kaynaklardaki strateji/formul fikirlerini bizim verimizle test etmek; kullanici YALNIZ kapidan
+  gecen sonuctan haberdar edilir ("karli birsey cikarsa bana haber versin, cikmazsa haber vermesin").
+- **Kapi (`fikir/kapi.py`, kart basina gevsetilmez):** >= 100 islem, >= 20 gun, toplam PnL > 0 (ucret dahil), ilk
+  ve ikinci yari ayri ayri > 0, gunluk ortalama PnL'in %99 bootstrap alt siniri > 0, en karli sehir ve en karli
+  gun cikinca da > 0. `yerine` tipi kart ayrica ayni gunlerde canli METAR-peak'i yenmeli (fark alt siniri > 0,
+  >= 20 ortak gun).
+- **Zaman guvenligi (`fikir/veri.py`):** dolum karar anindan SONRAKI ilk emir defteri goruntusu (S23 look-ahead);
+  METAR ve tahmin yalniz o ana kadar sisteme dusmus olanlar; sonuc yalniz resmi Polymarket cozumu; kirli gun
+  2026-11-17 haric; emir defteri boslugu 2026-09-28 -> 11-11.
+- **Her kart bir kez test edilir;** parametreler testten once sabit. Kapidan gecen sonuc canli bota UYGULANMAZ,
+  kullanici onayi gerekir (paper mode degismez).
+- **Sinirlar:** kod indirilip calistirilmaz, depo klonlanmaz; Reddit yalniz kullanicinin kendi anahtariyla; X
+  yalniz gelen kutusu + resmi oEmbed (giris duvari / bot korumasi asilmaz).
 
 ---
 
@@ -1099,6 +1120,18 @@ Bir ariza ile karsilasildiginda once buraya bak, sonra gerekirse kod kanitlarini
   `open`'a donmemeli.
 - **Cozum:** `fetch_and_save` icinde `existing.status`'a yalniz korumali satir yazmali;
   `tests/test_scraper_terminal_status.py`. Eski kayitlar (553 market) 2026-12-12'de `scripts/fix_settled_market_status.py` ile onarildi (369 `settled_win`, 184 `settled_loss`); ayni bozulma baska bir DB kopyasinda gorulurse once dry-run, sonra `--apply` (`--db` ile yol ver).
+
+### S30. Fikir avi calismiyor, kayit gelmiyor ya da beklenen bildirim yok (2026-12-12)
+
+- **Once:** bildirim YALNIZ kapidan gecen kartta gelir; cogu gun sessizlik normaldir. Haftalik ozet
+  `C:\JUNBO data\arastirma\haftalik\`.
+- **Kontrol:** `python fikir/calistir.py durum` -> kaynak basina `son_basari` / `son_hata`, kayit ve kart sayilari.
+  Hata alan kaynagin penceresi ilerlemez; sonraki tur ayni araligi yeniden ister.
+- **Gorev:** Claude uygulamasi > Scheduled > "Junbo fikir avi" (07:30, +~12 dk). Uygulama kapaliysa sonraki
+  acilista calisir; 7 gunden gec kalan tur atlanir. Talimat `fikir/GOREV.md` (degisiklik icin gorevi yeniden
+  kurmak gerekmez).
+- **Bilinen:** Reddit anahtarsiz erisim 403/429 (kaynak "atlandi"); X metni oEmbed'den gelmezse kayit kullanici
+  notuyla elemeye girer; Polymarket alan bekcisi WARP proxy ister (S25).
 
 ---
 
