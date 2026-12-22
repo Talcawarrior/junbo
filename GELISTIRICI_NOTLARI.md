@@ -239,6 +239,7 @@ python -m pytest tests/test_accounting.py tests/test_settler_polymarket.py tests
 
 # 6) FULL suite (push oncesi)
 python -m pytest tests/ --ignore=tests/test_betting_idempotency.py --ignore=tests/test_comprehensive.py --tb=short -q
+# 2026-12-22 (online backup) bulut (Linux, py 3.12.3, pytest 9.2.0, .env yok): 1051 passed, 20 skipped, 15 failed + 2 error (416 sn; +10 test test_backup_online). 17 kirik degisiklik oncesiyle (3702188: 1041 passed) AYNI, hepsi ortam: .env/POLY_PROXY yok 11, pywin32 yok 1, canli veri + Testville 2, mikro saniyelik saat 1, pytest 9 monkeypatch 2 (pytest 8.4.2 ile geciyor); ayrinti S34. Windows'ta kosulmadi.
 # 2026-12-22 (CLOB WebSocket yolu) gercek: 1054 passed, 6 skipped, 0 failed (900 sn; +8 test: test_clob_rest_poll +6 (1 guncellendi), test_clob +2; tam kosuda WARP kopuklugu canli gamma testini kirdi (bot.log ayni dakikalarda 'Host unreachable'), test_live_data_smoke yeniden kostu: gecti; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-22 (orderbook alis tarafi) gercek: 1046 passed, 6 skipped, 0 failed (1047 sn; +3 test: test_clob_rest_poll +2, test_fikir_veri +1; tam kosuda WARP kopuklugu 3 canli testi kirdi ve 1 testi atlatti, WARP duzelince test_regression_fixes + test_warp_health_script yeniden kostu: 30/30; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-12 (fikir avi) gercek: 1043 passed, 6 skipped, 0 failed (522 sn; +67 test test_fikir_*; 6 test commit'lenmemis replay seceneklerinden).
@@ -378,6 +379,7 @@ Hangi dosya hangi kurali korur:
 
 | Hata | Cozum |
 |---|---|
+| **Gunluk DB yedekleri ham dosya kopyasiydi: WAL'deki satirlar eksik, yazilirken kopya yirtilabilir (2026-12-22)** | `scripts/backup_databases.py` bot.db, orderbook.db, actuals.db, backtest.db'yi `shutil.copy2` ile kopyaliyordu (son uc DB icin bu kopyalar TEK yedek). WAL modunda `-wal`'daki commit'li satirlar kopyaya girmez (test: 350 satirin yalniz 100'u); kopya sirasinda checkpoint ya da rollback-journal modunda yazma olursa kopya tutarsiz olur (sqlite.org/howtocorrupt.html 1.2). COZUM (`db_backup.py::create_backup` ornegi): SQLite online backup API'si, `<stem>_YYYYMMDD_HHMMSS.db.part`'a `src.backup(dst, pages=4096)` adim adim; kopyada `journal_mode=DELETE`, `-wal`/`-shm` artiklari silinir; `quick_check(1)` `ok` degilse kopya reddedilir; gecince `os.replace` ile asil ada. Hata ya da zaman asiminda yarim kopya kalmaz; oldurulen kosunun `.part` artigini sonraki kosu siler. Ad, `KEEP_LAST_BY_PREFIX`, 90 gun silme, marker ve D: yoksa marker'siz exit 1 ayni. Bulgu: kod ve notlara gore `orderbook.db` WAL degil DELETE modunda; surekli yazilan DELETE-modu DB'nin tutarli kopyasi son turda yazarlari bekletir (S34). |
 | **Yedekler C:'yi yine doldurdu: 152 GB, 30 gunluk tam bot.db kopyasi (2026-12-22)** | Kullanici: "harddiskte yine cok az yerim kaldi". Olcum (`C:\JUNBO data\backups`): `bot_scheduled` 30 dosya 62,2 GB; `orderbook` 7 dosya 51,1 GB (her biri 7.0-7.5 GB); `bot` 21 dosya 16,2 GB; `backtest` 21 dosya 10,3 GB; `bot_startup` 9 dosya 8,1 GB. Kok neden: `db_backup.MAX_BACKUPS=30` bot.db ~210 MB iken konmustu (2026-08-11); bot.db 2.4 GB oldu, 2026-11-18'de veri + yedek C:'ye tasindi ve 30 kopya ~5 haftada birikti (2026-11-18 notu ~51 GB'i gormus, yalniz startup'i 3'e indirmisti). COZUM (kullanici "Yedekleri duzelt" + "d yi taktim, backuplari oraya tasi"): `MAX_BACKUPS` 30 -> 7 (startup 3; offsite ayni sinir); yeni `utils.db_paths.get_backup_dir()` (`.env` `JUNBO_BACKUP_DIR`, yoksa `<veri>\backups`) `db_backup.py` + `scripts/backup_databases.py`'de; klasor `D:\JUNBO data\backups\gunluk` (eski `D:\JUNBO data\backups` icindeki uzun sureli yedeklere budama ve 90 gun silme dokunmasin diye alt klasor). D: takili degilse `create_backup` None doner (bot cokmez), `backup_databases.py` marker yazmadan exit 1 (`data_watchdog` 6 dk'da bir tekrar dener); kopya C:'ye YAZILMAZ. HEAT runner'in kucuk yedekleri (`HEAT_BACKUP_DIR`: `bias_params_pre_main_write_*`, `settlements_pre_bridge_*`) C:'de kalir. Tasima: tek seferlik `scripts/migrate_backups_to_d.py` (once yedek testleri, plan + "E" onayi, sonra budama + test artiklari, `.env`, `/api/restart`, kopyala-dogrula-sil; tekrar calistirilabilir). Test: `tests/test_backup_location.py`, `tests/test_migrate_backups_to_d.py`. Ayrinti S33. |
 | **Testler canli bot.db'nin tam kopyasini aliyordu (2026-12-22)** | Neden: `config.settings` .env'i yukler; `.env` `JUNBO_DATA_DIR` yuzunden `get_db_path()` testlerde de CANLI bot.db'yi verir (conftest yalniz `Config.DB_PATH`'i degistirir; `live_bot_db` bunu bilerek kullanir). (1) `tests/test_critical_bugs.py::TestDBProtection` `test_db_backup_function_works` / `test_reset_endpoint_has_backup` `create_backup("test")` / `("pre_reset_test")` ile canli DB'yi yedekliyordu (`with tempfile.TemporaryDirectory()` hicbir seye baglanmamisti); yerel kopya siliniyor, `mirror_offsite`'in `JUNBO_OFFSITE_DIR`'a yazdigi esi kaliyordu: her tam kosu 2 x ~2.4 GB, etiket basina 30'a kadar. (2) `tests/test_api_integration.py` `with TestClient(app)` lifespan'i `create_backup("startup")` cagiriyordu: gunde 1 canli kopya + offsite esi; ustelik canli `.last_startup_backup` marker'ini yazip botun o gunku kendi startup yedegini atlatiyordu. Sahte `JUNBO_DATA_DIR` / `JUNBO_OFFSITE_DIR` ile dogrulandi: eski kod bu testlerde 4 yedek dosyasi + marker yazdi, yeni kod hicbir sey. COZUM: iki test gecici DB + gecici yedek klasoru kullanir; `tests/conftest.py::_no_real_backups` (OTURUM kapsamli: modul kapsamli TestClient fixture'indan once kurulur) `JUNBO_BACKUP_DIR` / `JUNBO_OFFSITE_DIR`'i siler ve `db_backup.DB_PATH`'i gecici test DB'sine baglar (yedek + startup marker onun yanina). `test_backup_exists` `.env` `JUNBO_BACKUP_DIR` klasorune bakar; klasor yoksa (D: takili degil) atlanir. Test: `tests/test_backup_location.py::test_suite_never_backs_up_the_live_db`. |
 | **`pre_reset` budamasi baska etiketlerin dosyalarini sayip gercek yedegi siliyordu (2026-12-22)** | `db_backup._primary_backups` `bot_{label}_*` glob'u kullaniyordu: `bot_pre_reset_*` ayni zamanda `pre_reset_cli` ve `pre_reset_test` dosyalarini yakalar. Ada gore siralamada `..._cli_` / `..._test_` "en yeni" sayildigindan `pre_reset` budamasi (/api/reset oncesi guvenlik yedegi) once GERCEK `pre_reset` dosyalarini siliyordu; offsite'ta 7+ test kopyasi varken yeni reset yedegi hemen silinebiliyordu. COZUM: yalniz `_label_of(dosya) == label` olanlar sayilir. Test: `tests/test_backup_location.py::test_prune_keeps_labels_apart`. |
@@ -1199,6 +1201,56 @@ Bir ariza ile karsilasildiginda once buraya bak, sonra gerekirse kod kanitlarini
   kopyasi + startup marker yazdi, yeni kodda 0. Bulut (Linux, `.env` yok) tam suite: 15 failed + 2 error,
   degisiklik oncesiyle AYNI kume (`.env`/WARP/pywin32 yok, `Testville` sirasi, saat farki); yeni kirik yok,
   1041 passed. Windows'ta tam suite kosulmadi; tasima betigi yedek testlerini uretim makinesinde calistirir.
+
+### S34. Gunluk yedek: "bastan basladi" / "yazarlar ~N sn bekledi" ya da `*.db.part` (2026-12-22)
+
+- **Ne degisti:** `scripts/backup_databases.py` DB'leri ham dosya kopyasi yerine SQLite online backup API'si ile alir
+  (`_online_backup`). Kaynak `mode=rw` ve 60 sn busy timeout ile acilir; `src.backup(dst, pages=4096)` 16 MB'lik
+  adimlarla kopyalar (adimlar arasinda kaynakta kilit yok). Kopyada `PRAGMA journal_mode=DELETE`, sonra
+  `-journal`/`-wal`/`-shm` artiklari silinir ve `PRAGMA quick_check(1)` kosar (kopya duz yolla acilir: yedek
+  klasoru ag yolu da olabilir, `file:` URI'si onu acmaz). Yazilirken ad
+  `<stem>_YYYYMMDD_HHMMSS.db.part`; `quick_check` `ok` donunce `os.replace` ile `<stem>_YYYYMMDD_HHMMSS.db`.
+  Ad bicimi, `KEEP_LAST_BY_PREFIX` (7), 90 gun silme, marker, `get_backup_dir()` ve D: yoksa marker'siz exit 1
+  DEGISMEDI. Kopya tek dosyadir: geri yuklemede yan dosya gerekmez.
+- **Bastan baslama:** SQLite adimli yedegi, baska bir baglanti kaynaga yazinca 1. sayfadan yeniden baslatir. WAL
+  modunda yedek kaynakta en basta okuma islemi acar: goruntu sabit kalir, bastan baslama olmaz, yazarlar beklemez
+  (yedek suresince `-wal` buyur). Rollback-journal (DELETE) modunda acik okuma islemi yazarlari bekletir; bu yuzden
+  once kilitsiz denenir, 2 bastan baslamadan (`MAX_RESTARTS`) sonra son tur okuma islemiyle biter. Log satirlari:
+  `kaynaga yazildi, yedek bastan basladi (N)`, `delete modunda 2 kez bastan basladi; kalan tur okuma kilidiyle biter
+  (yazarlar bekler)`, sonda `son tur okuma kilidiyle bitti; yazarlar ~N sn bekledi`.
+- **Etkisi:** kilitli tur yazarin busy timeout'unu (toplayici 30 sn, bot CLOB arsivi 10 sn) asarsa toplayici
+  `Cycle error: database is locked` yazar (o turun kalan satirlari kaybolur, sonraki tur normal), bot
+  `CLOB arsiv hatasi` WARNING yazar (o 5 dk'lik arsiv satirlari kaybolur, fiyat guncellemesi etkilenmez). Gunde en
+  fazla bir kez, yalniz yedek dakikalarinda.
+- **Journal modu kontrolu (salt okunur):**
+  `python -c "import sqlite3; print(sqlite3.connect('file:///C:/JUNBO%20data/orderbook.db?mode=ro', uri=True).execute('PRAGMA journal_mode').fetchone()[0])"`
+  (`actuals.db` icin dosya adini degistir). `wal` ise bekleme olmaz. Kod ve notlara gore (`bot_loop.py`
+  "orderbook.db delete-journal", `backtest/engine.py`, 2026-11-20 kilit kaydi) orderbook.db `delete`; uretimde
+  2026-12-22'de dogrulanamadi.
+- **Kalici cozum (karar kullanicinin; 2026-12-22 itibariyla YAPILMADI):** `orderbook.db` ve `actuals.db`'yi WAL'e
+  almak (`PRAGMA journal_mode=WAL`, kalicidir). Once okuyucularin (`backtest/engine.py` notu, `mode=ro` acan
+  betikler) WAL ile calistigi kontrol edilmeli.
+- **`*.db.part` dosyasi:** suren yedek. Oldurulen kosunun artigi (adindaki zaman 2 saatten eski,
+  `STALE_PART_SECONDS`) sonraki kosunun basinda silinir. Geri yukleme icin kullanilmaz.
+- **Basarisiz kopya:** `quick_check` gecmezse ya da kopya hata verirse `.part` ve yan dosyalari silinir, 60 sn sonra
+  tekrar (5 deneme). 30 dk ust sinir (`BACKUP_MAX_SECONDS`; watchdog betigi 60 dk'da oldurur) asilirsa
+  `Yedek zaman asimi, tekrar denenmeyecek` yazar ve o DB o tur atlanir.
+- **Olcum (2026-12-22, bulut konteyner, 7,53 GB sentetik orderbook: canli sema + 3 index, 23,6 M satir, soguk
+  onbellek):** ham kopya 18,0 sn (418 MB/sn); online backup `pages=4096` 16,0 sn (471 MB/sn, 449 adim);
+  `quick_check(1)` 72,5 sn; `integrity_check(1)` 245,0 sn (3,4 kat). `integrity_check` gunluk dogrulama icin fazla
+  yavas, `quick_check` secildi. Uctan uca `copy_with_retry` (sicak onbellek), ayri surec 0,2 sn'de bir commit
+  (timeout 30): DELETE'de 2 bastan baslama ve kilitli tur, yedek 12 sn + `quick_check` 15 sn, yazarin en uzun
+  bekleyisi 11,2 sn, hata yok; WAL'de 0 bastan baslama, 11 sn + 16 sn, en uzun bekleyis 0,08 sn. Uretimde (C: ->
+  harici D:) sure disk hizina bagli: ilk gercek kosunun `online backup N sn (M MB/sn) ...` satirina bakilmali.
+- **Dogrulama:** `tests/test_backup_online.py` 10 test: acik WAL'deki commit'li satirlar kopyada (eski kodda 350
+  yerine 100 satir); `quick_check` ve tek dosya; ad ve budama ayni; `.part` temizligi; basarisiz kopya silinir;
+  `quick_check` reddi; gercek bozulma ve kayip kopya `ok` sayilmaz; zaman asimi; WAL'de bastan baslama yok ve yazar
+  beklemez; DELETE'de 2 bastan baslama, sonra kilitli tur. Tam suite (bulut Linux, Python 3.12.3, pytest 9.2.0,
+  `.env` yok): 1051 passed, 20 skipped, 15 failed + 2 error. Kirik 17 test degisiklik oncesinde (3702188, 1041 passed)
+  de AYNI, hepsi ortam: `.env`/`POLY_PROXY` yok (`test_metar_peak_config` 6, `test_regression_fixes` 5), pywin32 yok
+  (`test_latent_bugs` import), canli veri yok + `Testville` (`test_settlement_gate` 2), mikro saniyelik saat
+  (`test_critical_bugs` naive: iki `now()` farki negatif), pytest 9 monkeypatch geri almasi (`test_executor_exit` 2;
+  pytest 8.4.2 ile geciyor). Windows'ta tam suite kosulmadi.
 
 ---
 
