@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -18,6 +19,8 @@ logger = logging.getLogger("SCRAPER_CLOB_STREAM")
 
 MARKET_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
+_PING_SN = 10.0  # belge: 10 sn'de bir "PING" metin cercevesi; sunucu "PONG" doner
+_saat = time.monotonic  # testler sahte saatle degistirir
 
 
 def _proxy_url() -> str | None:
@@ -107,24 +110,34 @@ class CLOBMarketStream:
                 await session.close()
 
     async def _consume(self, ws, stop: asyncio.Event) -> None:
+        # 2026-12-22: Polymarket belgesi (docs.polymarket.com/market-data/realtime-data) 10 sn'de bir
+        # "PING" ister; eskiden yalniz 10 sn sessizlikte gidiyordu (yogun akista hic). Abone olununca
+        # defter goruntuleri JSON DIZISI gelir; _event dizi kabul etmedigi icin hepsi dusuyordu.
+        son_ping = _saat()
         while not stop.is_set():
+            if _saat() - son_ping >= _PING_SN:
+                await ws.send_str("PING")
+                son_ping = _saat()
             try:
-                msg = await asyncio.wait_for(ws.receive(), timeout=10.0)
+                msg = await asyncio.wait_for(ws.receive(), timeout=_PING_SN)
             except asyncio.TimeoutError:
                 await ws.send_str("PING")
+                son_ping = _saat()
                 continue
             if msg.type == aiohttp.WSMsgType.TEXT:
                 if msg.data == "PONG":
                     continue
                 try:
-                    payload = _event(json.loads(msg.data))
+                    data = json.loads(msg.data)
                 except json.JSONDecodeError:
                     logger.warning("Ignoring malformed CLOB market event")
                     continue
-                if payload:
-                    result = self.on_event(payload)
-                    if asyncio.iscoroutine(result):
-                        await result
+                for item in data if isinstance(data, list) else [data]:
+                    payload = _event(item)
+                    if payload:
+                        result = self.on_event(payload)
+                        if asyncio.iscoroutine(result):
+                            await result
             elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                 raise ConnectionError("CLOB market websocket closed")
 

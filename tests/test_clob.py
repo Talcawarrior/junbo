@@ -158,6 +158,43 @@ def test_consume_pings_on_timeout_and_ignores_pong():
     assert received == [{"x": 1}]
 
 
+def test_consume_dispatches_each_event_of_a_json_array():
+    """Polymarket abone olunca defter goruntulerini JSON DIZISI olarak yollar (belge, 2026-12-22)."""
+    from aiohttp import WSMsgType
+
+    received = []
+    stream = CLOBMarketStream(["tok"], lambda ev: received.append(ev))
+    ws = _RecvQueueWS(
+        [_Msg(WSMsgType.TEXT, '[{"event_type": "book", "asset_id": "a"}, {"event_type": "book", "asset_id": "b"}, 5]')]
+    )
+
+    async def run():
+        with pytest.raises(ConnectionError):
+            await stream._consume(ws, asyncio.Event())
+
+    asyncio.run(run())
+    assert [ev["asset_id"] for ev in received] == ["a", "b"]
+
+
+def test_consume_sends_ping_every_10s_even_when_busy(monkeypatch):
+    """Belge: 10 sn'de bir PING. Eskiden yalniz 10 sn sessizlikte gidiyordu, yogun akista hic (2026-12-22)."""
+    from aiohttp import WSMsgType
+
+    import scrapers.clob_stream as cs
+
+    saat = iter(range(0, 10_000, 11))  # her okuma 11 sn ileri
+    monkeypatch.setattr(cs, "_saat", lambda: next(saat), raising=False)
+    stream = CLOBMarketStream(["tok"], lambda ev: None)
+    ws = _RecvQueueWS([_Msg(WSMsgType.TEXT, '{"x": 1}'), _Msg(WSMsgType.TEXT, '{"x": 2}')])
+
+    async def run():
+        with pytest.raises(ConnectionError):
+            await stream._consume(ws, asyncio.Event())
+
+    asyncio.run(run())
+    assert ws.sent.count("PING") >= 2
+
+
 def test_consume_ignores_malformed_json():
     from aiohttp import WSMsgType
 

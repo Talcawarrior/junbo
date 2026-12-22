@@ -312,6 +312,10 @@ Degisiklik oldugunda bu bolumu de guncelle.
      clob_stream.py) onceden tanimliydi ama HIC kullanilmiyordu; main.py'de
      state.tasks["clob_stream"] olarak baslatilir. Fiyat olayi gelince ilgili
      WeatherMarket.yes_price/no_price guncellenir (status degistirilmez).
+     **2026-12-22 duzeltme (kullanici "Evet, duzelt"):** abonelik bot market numarasiyla, olay
+     `market` (kosul kimligi) alaniyla eslesiyordu -> WS baglansa bile HIC fiyat guncellenmezdi; WS
+     WARP uzerinden zaten kurulamiyor (2026-08-17). Artik YES token ile abonelik, `asset_id` esleme,
+     5 sn toplu yazim; REST yedegi (5 dk) HER ZAMAN calisir; WS 30 dk'da bir yeniden denenir.
   2. **Spread sehir secimi: ANA KRITER "tahmini EN AZ SAPAN" sehirdir, sicaklik DEGIL.**
      Kullanici ornegi (2026-08-11): London tahmini 20C az sapiyorsa SECILIR,
      Kahire tahmini 45C cok sapiyorsa ELENIR. Sicaklik degeri ONEMLIDIR.
@@ -341,7 +345,8 @@ Degisiklik oldugunda bu bolumu de guncelle.
 - **MARKET DURUMU (2026-12-09, kullanici "Evet, duzelt"):** `expired` / `settled_win` / `settled_loss` terminaldir; tarama (`scrapers/polymarket.py::fetch_and_save`) yalniz fiyat ve `raw_data` tazeler, durumu EZMEZ (kosulsuz satir 2026-07-18 korumasini etkisiz birakiyordu; GELISTIRICI_NOTLARI S29). Bet sonucu/PnL etkilenmedi; eski 553 market 2026-12-12'de `scripts/fix_settled_market_status.py` ile `settled_*` yapildi (yedek `fix_settled_market_status_20261211_234529.json`, veri klasorunde).
 - **FIKIR AVI (2026-12-12, kullanici "Evet, kur"):** gunluk arastirma sistemi `fikir/` + Claude uygulamasinda zamanlanmis gorev "Junbo fikir avi" (07:30, talimat `fikir/GOREV.md`). Bildirim YALNIZ kapidan gecen kartta (kullanici: "karli birsey cikarsa haber versin, cikmazsa haber vermesin"); kapidan gecen sonuc canli bota UYGULANMAZ, kullanici onayi gerekir. Esikler `fikir/kapi.py` (GELISTIRICI_NOTLARI 12.11, kart basina gevsetilmez). Bulut yok: test yerel veriye bagli. Veri `C:\JUNBO data\arastirma\`. Pilot degerlendirme 2026-12-26.
 - **ORDERBOOK ALIS (2026-12-15, kullanici "Evet, incele"):** `orderbook_snapshots` iki yazar: toplayici (10 dk, gercek `token_id`) + botun REST yedegi (~5 dk, `token_id='0'`). Yedek 2026-11-18 18:11 -> 2026-12-16 13:13 UTC arasi YALNIZ `best_ask` yazdi (8.626.404 satir; derinlik 0.0 / seviye 0 = bilinmiyor, bos defter degil); 2026-12-17'den beri tam defter ozeti (`utils/orderbook_metrics.parse_orderbook`). Toplayici satirlarinda ~%40-50 bos alis GERCEK (YES/NO defterleri ayna, tek tarafli kova) -- kayit hatasi sanma. Alis gereken analizde `best_bid IS NOT NULL` ile suz (GELISTIRICI_NOTLARI S31).
-- **Son suite durumu:** 1046 passed, 6 skipped, 0 failed (2026-12-22, 1047 sn; orderbook alis tarafi, +3 test: test_clob_rest_poll +2, test_fikir_veri +1; tam kosuda WARP kopuklugu 3 canli testi kirdi ve 1 testi atlatti, WARP duzelince test_regression_fixes + test_warp_health_script yeniden kostu: 30/30; 6 test commit'lenmemis replay seceneklerinden).
+- **Son suite durumu:** 1054 passed, 6 skipped, 0 failed (2026-12-22, 900 sn; CLOB WebSocket yolu, +8 test: test_clob_rest_poll +6 (1 guncellendi), test_clob +2; tam kosuda WARP kopuklugu canli gamma testini kirdi (bot.log ayni dakikalarda 'Host unreachable'), test_live_data_smoke yeniden kostu: gecti; 6 test commit'lenmemis replay seceneklerinden).
+  Onceki: 1046/6/0 (2026-12-22, 1047 sn; orderbook alis tarafi, +3 test: test_clob_rest_poll +2, test_fikir_veri +1; tam kosuda WARP kopuklugu 3 canli testi kirdi ve 1 testi atlatti, WARP duzelince test_regression_fixes + test_warp_health_script yeniden kostu: 30/30; 6 test commit'lenmemis replay seceneklerinden).
   Onceki: 1043/6/0 (2026-12-12, 522 sn; fikir avi, +67 test test_fikir_*; 6 test commit'lenmemis replay seceneklerinden).
   Onceki: 976/6/0 (2026-12-12, 660 sn; eski market durumu onarimi, +5 test test_fix_settled_market_status; 6 test commit'lenmemis replay seceneklerinden).
   Onceki: 971/6/0 (2026-12-09, 687 sn; tarama durum korumasi, +5 test test_scraper_terminal_status; 6 test commit'lenmemis replay seceneklerinden).

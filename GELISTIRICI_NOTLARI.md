@@ -178,7 +178,7 @@ DOGRU OLCUM ICIN:
 | settlement | ~60 sn | Kapanis kontrolu, PnL guncelleme |
 | price_poller | ~30 sn | Canli fiyat guncelleme (CLOB REST) |
 | snapshot | 30 dk | Market snapshot arsivleme |
-| clob_stream | surekli | WebSocket canli fiyat |
+| clob_stream | surekli | WebSocket canli fiyat (YES token aboneligi) + REST yedegi 5 dk (her zaman; WS WARP'ta kurulamiyor, 2026-12-22) |
 | metar | ~30 dk | METAR cekme, peak tespit, bet acma |
 | weather_fetch | ~30 dk | Open-Meteo tahmin cekme |
 
@@ -238,6 +238,7 @@ python -m pytest tests/test_accounting.py tests/test_settler_polymarket.py tests
 
 # 6) FULL suite (push oncesi)
 python -m pytest tests/ --ignore=tests/test_betting_idempotency.py --ignore=tests/test_comprehensive.py --tb=short -q
+# 2026-12-22 (CLOB WebSocket yolu) gercek: 1054 passed, 6 skipped, 0 failed (900 sn; +8 test: test_clob_rest_poll +6 (1 guncellendi), test_clob +2; tam kosuda WARP kopuklugu canli gamma testini kirdi (bot.log ayni dakikalarda 'Host unreachable'), test_live_data_smoke yeniden kostu: gecti; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-22 (orderbook alis tarafi) gercek: 1046 passed, 6 skipped, 0 failed (1047 sn; +3 test: test_clob_rest_poll +2, test_fikir_veri +1; tam kosuda WARP kopuklugu 3 canli testi kirdi ve 1 testi atlatti, WARP duzelince test_regression_fixes + test_warp_health_script yeniden kostu: 30/30; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-12 (fikir avi) gercek: 1043 passed, 6 skipped, 0 failed (522 sn; +67 test test_fikir_*; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-12 (eski market durumu onarimi) gercek: 976 passed, 6 skipped, 0 failed (660 sn; +5 test test_fix_settled_market_status; 6 test commit'lenmemis replay seceneklerinden).
@@ -353,7 +354,7 @@ Hangi dosya hangi kurali korur:
 | `tests/test_market_outcome.py`, `tests/test_settler_polymarket.py` | Resmi cozum (2026-12-09): eski `umaResolutionStatus` ve 3 Aralik+ `resolutionStatus` ikisi de "resolved" sayilir (gercek Gamma yanit bicimi); `"active"`, diger degerler ve `closed=false` bekler; settler yeni alanla beti sonuclandirir, yazdigi `raw_data` replay icin okunur; sozluk olmayan JSON hata firlatmaz |
 | `tests/test_scraper_terminal_status.py` | Tarama (`fetch_and_save`) `settled_win` / `settled_loss` / `expired` durumunu ezmez, fiyati yine tazeler; `open` / `no_coords` marketler `open` izlenir; test kendi satirini siler (ayni sehir/kova/gunu kullanan `test_bucket_mapping` marketi kopya sanilmasin) |
 | `tests/test_fix_settled_market_status.py` | Eski durum onarimi (2026-12-12): settler kurali (YES/NO x won/lost); celiskili bet, betle celisen resmi sonuc ve `expired` disi durum atlanir; yalniz rotation (`closed`) betli ve betsiz market aday degil; `--apply` once yedek JSON, plan sonrasi durumu degisen satir ezilmez; dry-run DB'ye yazmaz |
-| `tests/test_clob_rest_poll.py` | CLOB REST yedegi (2026-11-18, 2026-12-15): her acik market icin `/book` istegi; `yes_price` canli en iyi satisla tazelenir; arsive tam defter ozeti (alis, derinlik, seviye) yazilir, kitapsiz kayit yalniz `best_ask`; `parse_orderbook` en iyi seviye ve derinlik; WS arsiv yazimi event loop disinda |
+| `tests/test_clob_rest_poll.py`, `tests/test_clob.py` | CLOB REST yedegi + WebSocket (2026-11-18, 2026-12-15, 2026-12-22): her acik market icin `/book`; `yes_price` en iyi satisla tazelenir; arsive tam defter ozeti; `parse_orderbook`; WS abonelik YES token ile, olay `asset_id` ile eslenir (belgedeki `book` / `price_change` / `best_bid_ask` bicimleri); yazim toplu ve event loop disinda, ayni ust seviye tekrar arsivlenmez; REST yedegi WS bagliyken ve ulasilamazken calisir, WS yeniden denenir; akis dizi mesajlarini ayirir, 10 sn'de bir PING |
 | `tests/test_fikir_*.py` | Fikir avi (2026-12-12): kaynak ayristiricilari ve tarih suzgeci (ag yok), link kimligi (X/twitter, izleme parametresi), kendi depomuz atlanir, Reddit anahtarsizsa atlanir; kutu (tekrar, esik, hata pencereyi ilerletmez, kart bir kez kapanir); kapi (istikrarli kar gecer; az islem, tek sehir, tek gun, ikinci yari zarari, gurultu, tabani yenemeyen `yerine` kalir; deterministik); veri (salt okunur baglanti, karar anindan SONRAKI dolum, o ana kadar sisteme dusmus METAR/tahmin, kirli gun, canli PnL formulu, canli METAR tabani); alan bekcisi (umaResolutionStatus -> resolutionStatus tekrari yakalanir); komut satiri akisi ve `deneme.py` sablonunun her kart metninde derlenmesi |
 
 > **Erken kapanis mekanizmalari KALDIRILDI (2026-08-12):** `RiskConfig`, `run_risk_management`, `check_stop_loss`, `check_take_profit`, `check_trailing_stop`, `check_time_decay`, `check_early_exit`, `check_rebalance`, `check_model_reversal`, `_reopen_after_stop_loss`, `partial_tp_done` silindi. Betler yalnizca settlement'ta kapanir. Silinen testler: `test_active_risk_management.py`, `test_take_profit_comprehensive.py`, `test_risk_behavior.py`, `edge/test_sl_reopen_chain.py`, `scripts/replay_test.py`. Suite: **633 passed, 7 skipped**.
@@ -376,6 +377,7 @@ Hangi dosya hangi kurali korur:
 
 | Hata | Cozum |
 |---|---|
+| **CLOB WebSocket yolu calisamazdi: yanlis kimlik + bagli WS REST'i durdururdu (2026-12-22)** | Belirti: yok (uretimde WS WARP uzerinden hic kurulamadi, bot hep REST'teydi). Kok neden (belgeyle dogrulandi): abonelik `WeatherMarket.id` ile (kanal CLOB token `asset_id` ister); olay `market` (kosul kimligi) ile eslesiyordu ve `price` taraf ayirt etmeden yes_price oluyordu; defter goruntusu dizileri `_event`'te dusuyordu; PING yalniz sessizlikte; REST yedegi yalniz WS dususunde calisiyordu -> bagli ama ise yaramayan WS fiyat tazelemesini ve arsivi sessizce durdururdu. COZUM: `_yes_token` + `_ws_defter_ozetleri` (book / price_change[] / best_bid_ask) + `_ws_fiyat_yaz` (5 sn toplu, event loop disinda, arsive yalniz ust seviye degisince); REST yedegi her zaman; 3 basarisizlikta WS 30 dk sonra yeniden; abonelik 30 dk'da bir tazelenir; `clob_stream._consume` dizi + 10 sn PING. Dogrulama (2026-12-22, restart PID 14920 -> 20288): yeni dongu basladi; WS 3 denemede `Host unreachable` (WARP) aldi ve 30 dk beklemeye gecti; REST yedegi baslangictan ~1 dk sonra 1831/2123 marketi arsivledi (eskiden WS denemeleri bitene kadar ~2+ dk beklerdi); yeni satirlarin hepsi tam defter bicimi. Test: `tests/test_clob_rest_poll.py`, `tests/test_clob.py`. |
 | **Orderbook arsivinde alis yoktu: REST yedegi yalniz ask yaziyordu (2026-12-15)** | Belirti: Aralik `orderbook_snapshots` satirlarinin %96'sinda `best_bid` bos. Kok neden: `bot_loop._clob_rest_poll_once` tam `/book` yanitindan yalniz en iyi satisi aliyor, `_archive_clob_prices` yalniz `best_ask` yaziyordu; 2026-11-18 arsiv yolu duzeltmesinden beri bu satirlar (`token_id='0'`, ~5 dk, tum acik marketler) canli DB'ye giriyor: 2026-12-16 13:13 UTC'ye kadar 8.626.404 satir; eski satirlarda `best_bid` NULL, derinlik 0.0, seviye sayilari 0 (sutun varsayilani: bos defter DEGIL, bilinmiyor; ayirt etmek icin `token_id = '0' AND num_ask_levels = 0 AND best_ask IS NOT NULL`). Toplayici saglam (~%40-50 bos alis gercek: tek tarafli defter; YES/NO defterleri ayna). COZUM: `utils/orderbook_metrics.py::parse_orderbook` tek kaynak (toplayici + yedek); yedek alis, derinlik, aralik, seviye sayilarini da yazar; `yes_price` yine en iyi satis. `fikir/veri.py::ilk_fiyat` tarafa gore dolu ilk goruntuyu secer. Eski satirlar duzelmez. Dogrulama (2026-12-22): yeni kod 2026-12-17 17:02 UTC'den beri canli (makine 16:56 UTC'de uykudan uyandi); son 100.000 satirda bos alis bot arsivinde %41, toplayicida %44; 2026-12-17 sonrasi eski bicim (ask seviyesi 0) satir yok; arsivin ara sira `database is locked` uyarisi onceki haftalarla ayni duzeyde (degisiklikle ilgisiz). Test: `tests/test_clob_rest_poll.py`, `tests/test_fikir_veri.py`. |
 | **Eski market durumlari onarildi (2026-12-12, S29 devami)** | 2026-12-09 tarama duzeltmesi yalniz ileriyi koruyordu; won/lost beti olan 553 market `expired` kalmisti. `scripts/fix_settled_market_status.py` settler kuraliyla (YES kazandi -> `settled_win`, NO kazandi -> `settled_loss`) geri yazdi: 369 / 184. Yalniz `expired` dokunulur; celiskili bet, betle celisen resmi sonuc (`parse_resolved_outcome`) ve baska durum atlanir (canli: 0 atlama). `--apply` once eski durumlari veri klasorune JSON yazar (`fix_settled_market_status_20261211_234529.json`), UPDATE durum hala `expired` ise yazar. Ayrica `scripts/export_backtest_excel.py` ve `scripts/report_daily_spread.py` biten market icin `status IN ('expired', 'settled_win', 'settled_loss')` okur. Test: `tests/test_fix_settled_market_status.py`. |
 | **Tarama sonuclanan / expired marketi yeniden `open` yapiyordu (2026-12-09)** | Belirti: won/lost beti olan 731 marketin 553'u `expired` (`settled_*` olmali); dunun marketleri birkac dakikada bir `open` <-> `expired`. Kok neden: `scrapers/polymarket.py::fetch_and_save` guncelleme dalinda kosulsuz `existing.status = status` (ilk commit, 2026-07-14), altindaki `_TERMINAL_MARKET_STATUSES` korumasini (2026-07-18) etkisiz birakiyordu. COZUM: kosulsuz satir silindi; fiyat ve `raw_data` yine tazelenir. Etki: bet sonucu/PnL degismedi; `data_pipeline/backfill_from_live_db.py` sonucu durumdan okudugu icin bu marketlerde `resolved_outcome=None` kaliyordu; snapshot/orderbook toplayicilari UTC gunu bitmis marketleri artik kazara orneklemez; METAR-peak (yalniz bugunun `open` marketleri) etkilenmez. Dogrulama: restart sonrasi (PID 13968 -> 9292) ilk taramada dunun (8 Aralik) 550 marketi tarandi ve `expired` kaldi (oncesinde her taramadan sonra ~561'i `open`'a donuyordu); settler'in her turda yazdigi "564 market expired (acik beti yok)" satiri kesildi. Test: `tests/test_scraper_terminal_status.py`. |
@@ -648,7 +650,8 @@ calisir (kesintiye karsi guvence):
 |------|--------|-----------|--------|
 | Market snapshot (YES/NO fiyat) | `bot.db` -> `market_snapshots` | `bot_loop.py` snapshot_loop (24/7) + `JunboSnapshot` task | 30 dk |
 | Orderbook derinlik | `orderbook.db` -> `orderbook_snapshots` | `Junbo-OrderbookCollect` (scripts/collect_orderbook.py) | 30 dk |
-| Orderbook (bot REST yedegi) | `orderbook.db` -> `orderbook_snapshots` (`token_id='0'`) | `bot_loop._clob_rest_poll_once` (WS ulasilamazken) | ~5 dk; 2026-12-17 17:02 UTC'den beri tam defter ozeti, 2026-11-18 -> 2026-12-16 yalniz ask (S31) |
+| Orderbook (bot REST yedegi) | `orderbook.db` -> `orderbook_snapshots` (`token_id='0'`) | `bot_loop._clob_rest_poll_once` (her zaman, 2026-12-22) | ~5 dk; 2026-12-17 17:02 UTC'den beri tam defter ozeti, 2026-11-18 -> 2026-12-16 yalniz ask (S31) |
+| Orderbook (bot WS) | `orderbook.db` -> `orderbook_snapshots` (`token_id='0'`, derinlik/seviye NULL) | `bot_loop._ws_fiyat_yaz` | WS bagliyken; en iyi alis/satis degisince, 5 sn toplu (2026-12-22) |
 | Gerceklesen hava durumu | `actuals.db` -> `actual_temperatures` | `Junbo-ActualsCollect` (scripts/collect_actuals.py) | 6 saat (guncel sehirlerde ayni gun tekrar cekilir) |
 | Bet kayitlari | `bot.db` -> `bets` | bot_loop (bet placer/settler) | her islem |
 | Backtest DB (cografi) | `backtest.db` (4 tablo) | `Junbo-SyncBacktest` (scripts/sync_backtest_db.py) | 6 saat |
@@ -1154,6 +1157,19 @@ Bir ariza ile karsilasildiginda once buraya bak, sonra gerekirse kod kanitlarini
   `_archive_clob_prices` zincirinde `parse_orderbook` ozeti geciyor mu bak (`tests/test_clob_rest_poll.py`).
 - **Ayri bosluk:** 2026-12-16 13:16 -> 2026-12-17 16:56 UTC bilgisayar uykudaydi (Kernel-Power 42); hicbir
   toplayici yazmadi, bot calismadi.
+
+### S32. CLOB fiyatlari: WS mi REST mi calisiyor, fiyat donmus mu (2026-12-22)
+
+- **Normal durum:** market WebSocket'i WARP SOCKS uzerinden kurulamiyor (2026-08-17'den beri). bot.log'da her
+  ~30 dk 3 `CLOB market stream disconnected` + `CLOB stream loop error` ve bir `WS ulasilamadi ...; REST yedegi
+  suruyor` satiri. Fiyat ve arsiv REST yedeginden gelir: her ~5 dk `CLOB REST poll: N/M market fiyati alindi`.
+- **Ariza belirtisi:** `CLOB REST poll` satirlari durduysa ya da acik marketlerde `weather_markets.last_updated`
+  10 dk'dan eskiyse fiyat donmustur. 2026-12-22 oncesi bagli ama ise yaramayan WS REST yedegini durdurabiliyordu;
+  artik REST ayri gorevde her zaman calisir.
+- **WS calisiyorsa:** `CLOB WS yes_price guncelleme hatasi` / `CLOB WS toplu yazim hatasi` uyarisi olmamali;
+  arsive WS satirlari (derinlik NULL) 5 sn'de bir toplu gelir. Abonelik YES token (`raw_data.clobTokenIds[0]`)
+  ile yapilir; olay `asset_id` ile eslenir (`market` alani kosul kimligidir, market numarasi DEGIL).
+- **Kontrol:** `tests/test_clob_rest_poll.py`, `tests/test_clob.py`.
 
 ---
 

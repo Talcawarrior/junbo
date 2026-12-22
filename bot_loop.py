@@ -798,16 +798,7 @@ def _clob_rest_poll_once() -> None:
 
         def _fetch(m):
             try:
-                tok = None
-                if m.raw_data:
-                    import json as _json
-
-                    d = _json.loads(m.raw_data)
-                    toks = d.get("clobTokenIds")
-                    if isinstance(toks, str):
-                        toks = _json.loads(toks)
-                    if isinstance(toks, list) and toks:
-                        tok = str(toks[0])
+                tok = _yes_token(m.raw_data)
                 if not tok:
                     return None
                 r = requests.get(
@@ -861,12 +852,10 @@ def _clob_rest_poll_once() -> None:
 
 
 def _archive_clob_price(wm, price: float) -> None:
-    """CLOB fiyat olayini orderbook.db'ye kalici arsivler (backtest icin).
+    """Tek fiyati orderbook.db'ye best_ask olarak arsivler (tek kayitlik sarmalayici, best-effort).
 
-    clob_stream WebSocket her fiyat degisimini aninda verir. Bu deger
-    orderbook_snapshots'a best_ask olarak yazilir; zamanla gercek CLOB fiyat
-    gecmisi birikir (backtest'ler bu seriyi kullanir). Best-effort: hata
-    sessiz gecilir, fiyat guncellemesini bloklamaz.
+    2026-12-22'den beri WS yolu da toplu `_archive_clob_prices` kullanir (`_ws_fiyat_yaz`);
+    bu sarmalayici geriye donuk uyum ve testler icin durur.
     """
     _archive_clob_prices([(wm, price)])
 
@@ -877,7 +866,8 @@ def _archive_clob_prices(items) -> int:
     wm: id/city/metric/target_date/threshold tasiyan herhangi bir nesne (ORM
     nesnesi degil, duz kopya onerilir). kitap: `utils.orderbook_metrics.parse_orderbook`
     ozeti (REST yedeginin tam defteri; alis, derinlik, seviye sayilari da yazilir). Kitap
-    yoksa (WS fiyat olayi) yalniz best_ask yazilir. token_id '0' = bot arsivi satiri
+    yoksa yalniz best_ask yazilir; WS olaylarinin ozeti yalniz en iyi alis/satis/aralik tasir
+    (derinlik ve seviye NULL = bilinmiyor). token_id '0' = bot arsivi satiri
     (collector satirlarindan ayirt etmek icin). Best-effort: hata WARNING olarak loglanir,
     fiyat guncellemesini bloklamaz. Yazilan satir sayisini doner.
     """
@@ -940,85 +930,219 @@ def _archive_clob_prices(items) -> int:
         return 0
 
 
-async def clob_stream_loop(state):
-    """Polymarket CLOB WebSocket — TUM acik weather marketleri gercek zamanli dinler.
+# 2026-12-22 (kullanici "Evet, duzelt"): WS yolu Polymarket belgesine gore duzeltildi
+# (docs.polymarket.com/market-data/realtime-data). Abonelik CLOB token (`asset_id`) ile, olaylar
+# `asset_id` ile eslenir; REST yedegi WS bagliyken de calisir (bagli ama sessiz WS fiyati dondurmasin).
+_CLOB_REST_ARALIK_SN = 300.0  # REST yedegi (tam defter) araligi
+_CLOB_WS_YAZ_SN = 5.0  # WS fiyat + arsiv toplu yazim araligi
+_CLOB_WS_YENILE_SN = 1800.0  # abonelik listesini tazelemek icin yeniden baglanma
+_CLOB_WS_HATA_SN = 30.0  # basarisiz WS denemesinden sonra bekleme
+_CLOB_WS_BEKLE_SN = 1800.0  # ust uste 3 basarisizliktan sonra WS'yi yeniden deneme
 
-    Kullanici karari 2026-08-11: "millet milisaniyelerle islem yapiyor" — polling
-    (5 dk) yerine WebSocket ile fiyat degisimlerini ANINDA almak icin.
-    2026-08-16 kullanici karari: sadece acik betli degil, TUM acik weather
-    marketlerin orderbook'u dinlenir + arsivlenir (backtest icin tam fiyat
-    gecmisi). Fiyat olayi gelince WeatherMarket.yes_price guncellenir ve
-    orderbook.db'ye best_ask arsivlenir.
+
+def _yes_token(raw_data) -> str | None:
+    """Gamma `raw_data`'sindaki `clobTokenIds`'in ilki: YES token (CLOB `asset_id`)."""
+    if not raw_data:
+        return None
+    try:
+        import json as _json
+
+        d = _json.loads(raw_data) if isinstance(raw_data, str) else raw_data
+        toks = d.get("clobTokenIds")
+        if isinstance(toks, str):
+            toks = _json.loads(toks)
+        if isinstance(toks, list) and toks and toks[0]:
+            return str(toks[0])
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def _ws_fiyat(deger) -> float | None:
+    """WS fiyat metni -> 0 < p < 1 ise float; "0" (alis yok), "1" (satis yok) ve bozuk deger None."""
+    try:
+        p = float(deger)
+    except (TypeError, ValueError):
+        return None
+    return p if 0 < p < 1 else None
+
+
+def _ws_defter_ozetleri(payload: dict) -> list[tuple[str, dict]]:
+    """Market kanali olayindan (asset_id, defter ozeti) listesi; yalniz en iyi satisi olanlar.
+
+    `book` tam defter (`parse_orderbook`), `price_change` (`price_changes[]` ogeleri) ve
+    `best_bid_ask` en iyi alis/satis tasir. Digerleri (`last_trade_price`, `tick_size_change`,
+    `new_market`, `market_resolved`) fiyat tazelemez.
+    """
+    from utils.orderbook_metrics import parse_orderbook
+
+    tur = payload.get("event_type")
+    if tur == "book":
+        tok = payload.get("asset_id")
+        oz = parse_orderbook(payload)
+        return [(str(tok), oz)] if tok and oz["best_ask"] is not None else []
+    if tur == "price_change":
+        ogeler = payload.get("price_changes") or []
+    elif tur == "best_bid_ask":
+        ogeler = [payload]
+    else:
+        return []
+    cikti: list[tuple[str, dict]] = []
+    for oge in ogeler:
+        if not isinstance(oge, dict) or not oge.get("asset_id"):
+            continue
+        ask = _ws_fiyat(oge.get("best_ask"))
+        if ask is None:
+            continue
+        bid = _ws_fiyat(oge.get("best_bid"))
+        spread = None if bid is None else round(ask - bid, 4)
+        cikti.append((str(oge["asset_id"]), {"best_bid": bid, "best_ask": ask, "spread": spread}))
+    return cikti
+
+
+def _ws_fiyat_yaz(items, son_yazilan: dict) -> int:
+    """WS'den biriken (token, market kopyasi, defter ozeti) kayitlarini TOPLU yazar (event loop disinda).
+
+    yes_price = en iyi satis (REST yedegiyle ayni anlam), yalniz `open` marketlerde. Arsive yalniz
+    en iyi alis/satisi son yazilandan farkli olanlar gider. Yazilan arsiv satiri sayisini doner.
+    """
+    if not items:
+        return 0
+    simdi = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        with get_session() as s:
+            for _tok, wm, oz in items:
+                ask = float(oz["best_ask"])
+                s.query(WeatherMarket).filter(WeatherMarket.id == wm.id, WeatherMarket.status == "open").update(
+                    {
+                        WeatherMarket.yes_price: ask,
+                        WeatherMarket.no_price: max(0.0, min(1.0, 1.0 - ask)),
+                        WeatherMarket.last_updated: simdi,
+                    },
+                    synchronize_session=False,
+                )
+            s.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("CLOB WS yes_price guncelleme hatasi: %s", exc)
+    yeni = []
+    for tok, wm, oz in items:
+        if son_yazilan.get(tok) != (oz.get("best_bid"), oz.get("best_ask")):
+            yeni.append((tok, wm, oz))
+    if not yeni:
+        return 0
+    yazilan = _archive_clob_prices([(wm, oz["best_ask"], oz) for _tok, wm, oz in yeni])
+    if yazilan:
+        for tok, _wm, oz in yeni:
+            son_yazilan[tok] = (oz.get("best_bid"), oz.get("best_ask"))
+    return yazilan
+
+
+async def clob_stream_loop(state):
+    """Polymarket CLOB fiyatlari: WebSocket (anlik) + REST yedegi (5 dk, tam defter).
+
+    Kullanici karari 2026-08-11: "millet milisaniyelerle islem yapiyor" -- fiyat degisimleri WS ile
+    ANINDA alinir. 2026-08-16: TUM acik weather marketler dinlenir + arsivlenir (backtest icin).
+    2026-12-22 duzeltmesi: abonelik YES token (`asset_id`) ile, olaylar `asset_id` ile eslenir
+    (eskiden market numarasi / `market` alani: WS baglansa bile hic esleme olmazdi); yazim 5 sn'de
+    bir toplu ve event loop disinda; REST yedegi WS bagliyken de calisir; 3 basarisiz denemeden
+    sonra WS 30 dk bekleyip yeniden denenir (WARP SOCKS uzerinden WS kurulamiyor, 2026-08-17).
     """
     from types import SimpleNamespace
 
     from scrapers.clob_stream import CLOBMarketStream
 
-    def _asset_ids():
+    harita: dict[str, SimpleNamespace] = {}  # YES token -> market kopyasi (bu baglanti icin)
+    bekleyen: dict[str, tuple] = {}  # token -> (token, market, defter ozeti); son gelen kazanir
+    son_yazilan: dict[str, tuple] = {}  # token -> (best_bid, best_ask) son arsivlenen
+
+    def _token_haritasi() -> dict[str, SimpleNamespace]:
         with get_session() as s:
             rows = (
-                s.query(WeatherMarket.id)
+                s.query(
+                    WeatherMarket.id,
+                    WeatherMarket.raw_data,
+                    WeatherMarket.city,
+                    WeatherMarket.metric,
+                    WeatherMarket.target_date,
+                    WeatherMarket.threshold,
+                )
                 .filter(WeatherMarket.status == "open")
-                .filter(WeatherMarket.id.isnot(None))
-                .distinct()
                 .all()
             )
-            return [str(r[0]) for r in rows]
+        yeni: dict[str, SimpleNamespace] = {}
+        for r in rows:
+            tok = _yes_token(r[1])
+            if tok:
+                yeni[tok] = SimpleNamespace(id=r[0], city=r[2], metric=r[3], target_date=r[4], threshold=r[5])
+        return yeni
 
     async def _on_event(payload: dict) -> None:
-        # CLOB market event: {"event_type": "price_change", "market": "<id>",
-        # "price": 0.42, "side": "BUY", ...} gibi. Sadece fiyat guncellemesi
-        # islenir; status/resolution gibi olaylar run_settle'a birakilir.
+        # Yalniz bellege yazar; DB yazimi _yazici'da toplu ve event loop disinda (2026-11-18 kilit dersi).
         try:
-            mkt = payload.get("market") or payload.get("asset_id")
-            price = payload.get("price")
-            if not mkt or price is None:
-                return
-            snap = None
-            with get_session() as s:
-                wm = s.query(WeatherMarket).filter_by(id=str(mkt)).first()
-                if wm is not None and wm.status == "open":
-                    wm.yes_price = float(price)
-                    wm.no_price = max(0.0, min(1.0, 1.0 - float(price)))
-                    wm.last_updated = datetime.now(timezone.utc).replace(tzinfo=None)
-                    snap = SimpleNamespace(
-                        id=wm.id, city=wm.city, metric=wm.metric, target_date=wm.target_date, threshold=wm.threshold
-                    )
-            if snap is not None:
-                # CLOB fiyatini orderbook.db'ye arsivle (backtest icin kalici).
-                # 2026-11-18: yazma event loop DISINDA (to_thread). orderbook.db
-                # rollback-journal; collector kilidindeyken sqlite 10 sn'ye kadar
-                # bekleyebilir -- senkron cagri tum asyncio dongusunu (scan,
-                # METAR, API) donduruyordu. Callback'ler sirali await edildigi icin
-                # ayni anda tek yazma ucusta olur.
-                await asyncio.to_thread(_archive_clob_price, snap, float(price))
+            for tok, oz in _ws_defter_ozetleri(payload):
+                wm = harita.get(tok)
+                if wm is not None:
+                    bekleyen[tok] = (tok, wm, oz)
         except Exception as e:  # noqa: BLE001
             logger.warning("CLOB event isleme hatasi: %s", e)
 
-    logger.info("CLOB stream loop basladi")
-    ws_fail_streak = 0
-    while state.is_running:
-        try:
-            assets = _asset_ids()
-            if not assets:
-                logger.info("CLOB stream: acik bet yok, 60 sn bekliyorum")
-                await asyncio.sleep(60)
+    async def _yazici() -> None:
+        while state.is_running:
+            await asyncio.sleep(_CLOB_WS_YAZ_SN)
+            if not bekleyen:
                 continue
-            # WS proxy ile baglanamiyorsa (SOCKS WARP WS desteklemiyor) REST
-            # polling yedigine dus. 2026-08-17: ws-subscriptions geo-block +
-            # WARP WS -> 'General SOCKS server failure'. Fiyat REST'ten gelir.
-            if ws_fail_streak >= 3:
-                logger.info("CLOB stream: WS ulasilamadi (streak=%d), REST polling yedigine gecildi", ws_fail_streak)
+            items = list(bekleyen.values())
+            bekleyen.clear()
+            try:
+                await asyncio.to_thread(_ws_fiyat_yaz, items, son_yazilan)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("CLOB WS toplu yazim hatasi: %s", e)
+
+    async def _rest_dongusu() -> None:
+        while state.is_running:
+            try:
                 await asyncio.to_thread(_clob_rest_poll_once)
-                await asyncio.sleep(300)  # 5 dk
-                continue
-            stream = CLOBMarketStream(assets, _on_event)
-            await stream.run(stop=asyncio.Event(), max_retries=None)
-            ws_fail_streak = 0
-        except asyncio.CancelledError:
-            logger.info("CLOB stream loop cancelled")
-            break
-        except Exception as e:  # noqa: BLE001
-            ws_fail_streak += 1
-            logger.error("CLOB stream loop error (%d): %s — retry 30sn", ws_fail_streak, e)
-            await asyncio.sleep(30)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("CLOB REST yedegi hatasi: %s", e)
+            await asyncio.sleep(_CLOB_REST_ARALIK_SN)
+
+    logger.info("CLOB stream loop basladi (WS + REST yedegi)")
+    gorevler = [asyncio.create_task(_rest_dongusu()), asyncio.create_task(_yazici())]
+    ws_fail_streak = 0
+    try:
+        while state.is_running:
+            try:
+                yeni = _token_haritasi()
+                harita.clear()
+                harita.update(yeni)
+                if not harita:
+                    logger.info("CLOB stream: acik market yok, 60 sn bekliyorum")
+                    await asyncio.sleep(60)
+                    continue
+                if ws_fail_streak >= 3:
+                    logger.info(
+                        "CLOB stream: WS ulasilamadi (streak=%d); REST yedegi suruyor, WS %d sn sonra tekrar",
+                        ws_fail_streak,
+                        int(_CLOB_WS_BEKLE_SN),
+                    )
+                    await asyncio.sleep(_CLOB_WS_BEKLE_SN)
+                    ws_fail_streak = 0
+                    continue
+                dur = asyncio.Event()
+                zamanlayici = asyncio.get_running_loop().call_later(_CLOB_WS_YENILE_SN, dur.set)
+                try:
+                    await CLOBMarketStream(list(harita), _on_event).run(stop=dur, max_retries=None)
+                finally:
+                    zamanlayici.cancel()
+                ws_fail_streak = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                ws_fail_streak += 1
+                logger.error("CLOB stream loop error (%d): %s -- %d sn sonra", ws_fail_streak, e, int(_CLOB_WS_HATA_SN))
+                await asyncio.sleep(_CLOB_WS_HATA_SN)
+    except asyncio.CancelledError:
+        logger.info("CLOB stream loop cancelled")
+    finally:
+        for g in gorevler:
+            g.cancel()
