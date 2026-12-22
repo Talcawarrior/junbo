@@ -760,6 +760,7 @@ def _clob_rest_poll_once() -> None:
     import requests
 
     from config.settings import bot_config
+    from utils.orderbook_metrics import parse_orderbook
 
     proxies = bot_config.polymarket.get_proxies()
     try:
@@ -816,21 +817,22 @@ def _clob_rest_poll_once() -> None:
                 )
                 if r.status_code != 200:
                     return None
-                book = r.json()
-                asks = [x for x in book.get("asks", []) if float(x.get("price", 0)) > 0]
-                if not asks:
+                kitap = parse_orderbook(r.json())
+                if kitap["best_ask"] is None:
                     return None
-                return float(min(asks, key=lambda x: float(x["price"]))["price"])
+                return kitap
             except Exception:
                 return None
 
         fetched = []
         with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as ex:
-            for m, ask in zip(markets, ex.map(_fetch, markets)):
-                if ask is None:
+            for m, kitap in zip(markets, ex.map(_fetch, markets)):
+                if kitap is None:
                     continue
-                fetched.append((m, ask))
-        updates = [(str(m.id), ask) for m, ask in fetched]
+                # 2026-12-15: tam defter ozeti arsive gider (alis, derinlik, seviye sayilari). Onceden
+                # yalniz ask yaziliyordu; 2026-11-18'den beri canli tablodaki arsiv satirlarinda alis bostu.
+                fetched.append((m, float(kitap["best_ask"]), kitap))
+        updates = [(str(m.id), ask) for m, ask, _kitap in fetched]
         # 2026-11-18: arsiv tek baglanti + tek transaction. Eskiden market basina
         # ayri baglanti/commit vardi; collector kilidinde her biri 5 sn bekliyordu.
         saved = _archive_clob_prices(fetched)
@@ -870,18 +872,23 @@ def _archive_clob_price(wm, price: float) -> None:
 
 
 def _archive_clob_prices(items) -> int:
-    """(wm, price) ciftlerini orderbook.db'ye TEK baglanti + TEK transaction ile yazar.
+    """(wm, price[, kitap]) kayitlarini orderbook.db'ye TEK baglanti + TEK transaction ile yazar.
 
     wm: id/city/metric/target_date/threshold tasiyan herhangi bir nesne (ORM
-    nesnesi degil, duz kopya onerilir). Best-effort: hata WARNING olarak loglanir,
+    nesnesi degil, duz kopya onerilir). kitap: `utils.orderbook_metrics.parse_orderbook`
+    ozeti (REST yedeginin tam defteri; alis, derinlik, seviye sayilari da yazilir). Kitap
+    yoksa (WS fiyat olayi) yalniz best_ask yazilir. token_id '0' = bot arsivi satiri
+    (collector satirlarindan ayirt etmek icin). Best-effort: hata WARNING olarak loglanir,
     fiyat guncellemesini bloklamaz. Yazilan satir sayisini doner.
     """
     import sqlite3
 
     now_iso = datetime.now(timezone.utc).isoformat()
     rows = []
-    for wm, price in items:
+    for item in items:
         try:
+            wm, price = item[0], item[1]
+            kitap = item[2] if len(item) > 2 and item[2] else {}
             td = getattr(wm, "target_date", None)
             rows.append(
                 (
@@ -892,10 +899,16 @@ def _archive_clob_prices(items) -> int:
                     str(td) if td is not None else None,
                     getattr(wm, "threshold", None),
                     float(price),
+                    kitap.get("best_bid"),
+                    kitap.get("bid_depth_usd"),
+                    kitap.get("ask_depth_usd"),
+                    kitap.get("spread"),
+                    kitap.get("num_bid_levels"),
+                    kitap.get("num_ask_levels"),
                     now_iso,
                 )
             )
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, IndexError):
             continue
     if not rows:
         return 0
@@ -913,8 +926,9 @@ def _archive_clob_prices(items) -> int:
                 conn.execute("ALTER TABLE orderbook_snapshots ADD COLUMN threshold REAL")
             conn.executemany(
                 "INSERT INTO orderbook_snapshots "
-                "(market_id, token_id, city, metric, target_date, threshold, best_ask, snapshot_time, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?, datetime('now'))",
+                "(market_id, token_id, city, metric, target_date, threshold, best_ask, best_bid, bid_depth_usd, "
+                "ask_depth_usd, spread, num_bid_levels, num_ask_levels, snapshot_time, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, datetime('now'))",
                 rows,
             )
             conn.commit()

@@ -238,6 +238,7 @@ python -m pytest tests/test_accounting.py tests/test_settler_polymarket.py tests
 
 # 6) FULL suite (push oncesi)
 python -m pytest tests/ --ignore=tests/test_betting_idempotency.py --ignore=tests/test_comprehensive.py --tb=short -q
+# 2026-12-22 (orderbook alis tarafi) gercek: 1046 passed, 6 skipped, 0 failed (1047 sn; +3 test: test_clob_rest_poll +2, test_fikir_veri +1; tam kosuda WARP kopuklugu 3 canli testi kirdi ve 1 testi atlatti, WARP duzelince test_regression_fixes + test_warp_health_script yeniden kostu: 30/30; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-12 (fikir avi) gercek: 1043 passed, 6 skipped, 0 failed (522 sn; +67 test test_fikir_*; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-12 (eski market durumu onarimi) gercek: 976 passed, 6 skipped, 0 failed (660 sn; +5 test test_fix_settled_market_status; 6 test commit'lenmemis replay seceneklerinden).
 # 2026-12-09 (tarama durum korumasi) gercek: 971 passed, 6 skipped, 0 failed (687 sn; +5 test test_scraper_terminal_status; 6 test commit'lenmemis replay seceneklerinden).
@@ -352,6 +353,7 @@ Hangi dosya hangi kurali korur:
 | `tests/test_market_outcome.py`, `tests/test_settler_polymarket.py` | Resmi cozum (2026-12-09): eski `umaResolutionStatus` ve 3 Aralik+ `resolutionStatus` ikisi de "resolved" sayilir (gercek Gamma yanit bicimi); `"active"`, diger degerler ve `closed=false` bekler; settler yeni alanla beti sonuclandirir, yazdigi `raw_data` replay icin okunur; sozluk olmayan JSON hata firlatmaz |
 | `tests/test_scraper_terminal_status.py` | Tarama (`fetch_and_save`) `settled_win` / `settled_loss` / `expired` durumunu ezmez, fiyati yine tazeler; `open` / `no_coords` marketler `open` izlenir; test kendi satirini siler (ayni sehir/kova/gunu kullanan `test_bucket_mapping` marketi kopya sanilmasin) |
 | `tests/test_fix_settled_market_status.py` | Eski durum onarimi (2026-12-12): settler kurali (YES/NO x won/lost); celiskili bet, betle celisen resmi sonuc ve `expired` disi durum atlanir; yalniz rotation (`closed`) betli ve betsiz market aday degil; `--apply` once yedek JSON, plan sonrasi durumu degisen satir ezilmez; dry-run DB'ye yazmaz |
+| `tests/test_clob_rest_poll.py` | CLOB REST yedegi (2026-11-18, 2026-12-15): her acik market icin `/book` istegi; `yes_price` canli en iyi satisla tazelenir; arsive tam defter ozeti (alis, derinlik, seviye) yazilir, kitapsiz kayit yalniz `best_ask`; `parse_orderbook` en iyi seviye ve derinlik; WS arsiv yazimi event loop disinda |
 | `tests/test_fikir_*.py` | Fikir avi (2026-12-12): kaynak ayristiricilari ve tarih suzgeci (ag yok), link kimligi (X/twitter, izleme parametresi), kendi depomuz atlanir, Reddit anahtarsizsa atlanir; kutu (tekrar, esik, hata pencereyi ilerletmez, kart bir kez kapanir); kapi (istikrarli kar gecer; az islem, tek sehir, tek gun, ikinci yari zarari, gurultu, tabani yenemeyen `yerine` kalir; deterministik); veri (salt okunur baglanti, karar anindan SONRAKI dolum, o ana kadar sisteme dusmus METAR/tahmin, kirli gun, canli PnL formulu, canli METAR tabani); alan bekcisi (umaResolutionStatus -> resolutionStatus tekrari yakalanir); komut satiri akisi ve `deneme.py` sablonunun her kart metninde derlenmesi |
 
 > **Erken kapanis mekanizmalari KALDIRILDI (2026-08-12):** `RiskConfig`, `run_risk_management`, `check_stop_loss`, `check_take_profit`, `check_trailing_stop`, `check_time_decay`, `check_early_exit`, `check_rebalance`, `check_model_reversal`, `_reopen_after_stop_loss`, `partial_tp_done` silindi. Betler yalnizca settlement'ta kapanir. Silinen testler: `test_active_risk_management.py`, `test_take_profit_comprehensive.py`, `test_risk_behavior.py`, `edge/test_sl_reopen_chain.py`, `scripts/replay_test.py`. Suite: **633 passed, 7 skipped**.
@@ -374,6 +376,7 @@ Hangi dosya hangi kurali korur:
 
 | Hata | Cozum |
 |---|---|
+| **Orderbook arsivinde alis yoktu: REST yedegi yalniz ask yaziyordu (2026-12-15)** | Belirti: Aralik `orderbook_snapshots` satirlarinin %96'sinda `best_bid` bos. Kok neden: `bot_loop._clob_rest_poll_once` tam `/book` yanitindan yalniz en iyi satisi aliyor, `_archive_clob_prices` yalniz `best_ask` yaziyordu; 2026-11-18 arsiv yolu duzeltmesinden beri bu satirlar (`token_id='0'`, ~5 dk, tum acik marketler) canli DB'ye giriyor: 2026-12-16 13:13 UTC'ye kadar 8.626.404 satir; eski satirlarda `best_bid` NULL, derinlik 0.0, seviye sayilari 0 (sutun varsayilani: bos defter DEGIL, bilinmiyor; ayirt etmek icin `token_id = '0' AND num_ask_levels = 0 AND best_ask IS NOT NULL`). Toplayici saglam (~%40-50 bos alis gercek: tek tarafli defter; YES/NO defterleri ayna). COZUM: `utils/orderbook_metrics.py::parse_orderbook` tek kaynak (toplayici + yedek); yedek alis, derinlik, aralik, seviye sayilarini da yazar; `yes_price` yine en iyi satis. `fikir/veri.py::ilk_fiyat` tarafa gore dolu ilk goruntuyu secer. Eski satirlar duzelmez. Dogrulama (2026-12-22): yeni kod 2026-12-17 17:02 UTC'den beri canli (makine 16:56 UTC'de uykudan uyandi); son 100.000 satirda bos alis bot arsivinde %41, toplayicida %44; 2026-12-17 sonrasi eski bicim (ask seviyesi 0) satir yok; arsivin ara sira `database is locked` uyarisi onceki haftalarla ayni duzeyde (degisiklikle ilgisiz). Test: `tests/test_clob_rest_poll.py`, `tests/test_fikir_veri.py`. |
 | **Eski market durumlari onarildi (2026-12-12, S29 devami)** | 2026-12-09 tarama duzeltmesi yalniz ileriyi koruyordu; won/lost beti olan 553 market `expired` kalmisti. `scripts/fix_settled_market_status.py` settler kuraliyla (YES kazandi -> `settled_win`, NO kazandi -> `settled_loss`) geri yazdi: 369 / 184. Yalniz `expired` dokunulur; celiskili bet, betle celisen resmi sonuc (`parse_resolved_outcome`) ve baska durum atlanir (canli: 0 atlama). `--apply` once eski durumlari veri klasorune JSON yazar (`fix_settled_market_status_20261211_234529.json`), UPDATE durum hala `expired` ise yazar. Ayrica `scripts/export_backtest_excel.py` ve `scripts/report_daily_spread.py` biten market icin `status IN ('expired', 'settled_win', 'settled_loss')` okur. Test: `tests/test_fix_settled_market_status.py`. |
 | **Tarama sonuclanan / expired marketi yeniden `open` yapiyordu (2026-12-09)** | Belirti: won/lost beti olan 731 marketin 553'u `expired` (`settled_*` olmali); dunun marketleri birkac dakikada bir `open` <-> `expired`. Kok neden: `scrapers/polymarket.py::fetch_and_save` guncelleme dalinda kosulsuz `existing.status = status` (ilk commit, 2026-07-14), altindaki `_TERMINAL_MARKET_STATUSES` korumasini (2026-07-18) etkisiz birakiyordu. COZUM: kosulsuz satir silindi; fiyat ve `raw_data` yine tazelenir. Etki: bet sonucu/PnL degismedi; `data_pipeline/backfill_from_live_db.py` sonucu durumdan okudugu icin bu marketlerde `resolved_outcome=None` kaliyordu; snapshot/orderbook toplayicilari UTC gunu bitmis marketleri artik kazara orneklemez; METAR-peak (yalniz bugunun `open` marketleri) etkilenmez. Dogrulama: restart sonrasi (PID 13968 -> 9292) ilk taramada dunun (8 Aralik) 550 marketi tarandi ve `expired` kaldi (oncesinde her taramadan sonra ~561'i `open`'a donuyordu); settler'in her turda yazdigi "564 market expired (acik beti yok)" satiri kesildi. Test: `tests/test_scraper_terminal_status.py`. |
 | **Betler 1 Aralik'tan beri sonuclanmiyordu: Polymarket cozum alanini degistirdi (2026-12-09)** | Belirti: son settlement 2026-12-01 22:41 UTC; 11 METAR-peak beti `placed`; log'da "pending >48h". Gamma `GET /markets/<id>`: 3 Aralik marketlerinden beri cozulen markette `umaResolutionStatus` YOK; `closed=true`, `resolutionStatus="resolved"`, `umaResolutionStatuses="[]"` ve kesin `outcomePrices` var. Canli markette `resolutionStatus="active"`; Kasim marketleri hala eski alanla geliyor. `_fetch_market_resolution`, `parse_resolved_outcome` ve `market_is_resolved` yalniz eski alana bakiyordu. COZUM: `utils/market_outcome.py` `RESOLUTION_STATUS_FIELDS` + `resolution_status_resolved` (iki alandan biri `"resolved"`); settler `closed` sartini korur ve `raw_data`'ya `resolutionStatus`'u da yazar; `market_is_resolved` sozluk olmayan JSON'da hata firlatmaz. Dogrulama: restart sonrasi (PID 13368 -> 13968) takili 11 bet 9 saniyede sonuclandi, hepsi Polymarket sonucuyla ayni (7 kazandi, 4 kaybetti, toplam -$6.20); acik bet 0. |
@@ -567,6 +570,7 @@ python db_backup.py --restore  # son yedegi geri al
 | `fikir/calistir.py` | fikir avi komut satiri: `topla`, `yeni`, `red`, `kart`, `ekle`, `kartlar`, `sonuc`, `test-edilemez`, `haftalik`, `durum`; zamanlanmis gorev talimati `fikir/GOREV.md` |
 | `fikir/kapi.py` | `ESIKLER` + `degerlendir` (karar kapisi, 12.11) |
 | `fikir/veri.py` | kart testleri icin salt okunur, zaman-guvenli veri (`ilk_fiyat`, `metar`, `tahminler`, `islem_pnl`, `canli_metar_gunluk`) |
+| `utils/orderbook_metrics.py` | `parse_orderbook`: CLOB `/book` ozeti (en iyi alis/satis, USD derinlik, aralik, seviye sayilari); toplayici ve botun REST yedegi ortak kullanir (2026-12-15) |
 | `tests/test_latent_bugs.py` | `ALLOWED_DEAD`, `REQUIRED_REACHABLE_MODULES`, no-mojibake |
 
 ---
@@ -644,6 +648,7 @@ calisir (kesintiye karsi guvence):
 |------|--------|-----------|--------|
 | Market snapshot (YES/NO fiyat) | `bot.db` -> `market_snapshots` | `bot_loop.py` snapshot_loop (24/7) + `JunboSnapshot` task | 30 dk |
 | Orderbook derinlik | `orderbook.db` -> `orderbook_snapshots` | `Junbo-OrderbookCollect` (scripts/collect_orderbook.py) | 30 dk |
+| Orderbook (bot REST yedegi) | `orderbook.db` -> `orderbook_snapshots` (`token_id='0'`) | `bot_loop._clob_rest_poll_once` (WS ulasilamazken) | ~5 dk; 2026-12-17 17:02 UTC'den beri tam defter ozeti, 2026-11-18 -> 2026-12-16 yalniz ask (S31) |
 | Gerceklesen hava durumu | `actuals.db` -> `actual_temperatures` | `Junbo-ActualsCollect` (scripts/collect_actuals.py) | 6 saat (guncel sehirlerde ayni gun tekrar cekilir) |
 | Bet kayitlari | `bot.db` -> `bets` | bot_loop (bet placer/settler) | her islem |
 | Backtest DB (cografi) | `backtest.db` (4 tablo) | `Junbo-SyncBacktest` (scripts/sync_backtest_db.py) | 6 saat |
@@ -1132,6 +1137,23 @@ Bir ariza ile karsilasildiginda once buraya bak, sonra gerekirse kod kanitlarini
   kurmak gerekmez).
 - **Bilinen:** Reddit anahtarsiz erisim 403/429 (kaynak "atlandi"); X metni oEmbed'den gelmezse kayit kullanici
   notuyla elemeye girer; Polymarket alan bekcisi WARP proxy ister (S25).
+
+### S31. Orderbook'ta `best_bid` bos ya da NO tarafi dolum bulunamiyor (2026-12-15)
+
+- **Belirti:** `orderbook_snapshots` satirlarinin cogunda `best_bid` bos; NO tarafli backtest ya da orta fiyat
+  (mid) analizi beklenenden az islem buluyor.
+- **Neden (yasanan):** 2026-11-18 18:11 -> 2026-12-16 13:13 UTC arasi botun REST yedegi (`token_id='0'`) yalniz
+  `best_ask` yazdi (8.626.404 satir). Bu satirlarda derinlik 0.0 ve seviye sayilari 0 sutun varsayilanidir:
+  bos defter DEGIL, bilinmiyor. Ayrica toplayici satirlarinin ~%40-50'sinde alis gercekten yoktur: YES ve NO
+  defterleri ayna (YES alis = 1 - NO satis), kovalarin cogu tek tarafli.
+- **Kontrol:** eski bicim satir = `token_id = '0' AND num_ask_levels = 0 AND best_ask IS NOT NULL`;
+  2026-12-17 17:02 UTC sonrasi bu satir hic olmamali. Son satirlarda bos alis orani bot arsivi ile toplayicida
+  birbirine yakin olmali (2026-12-22: %41 / %44).
+- **Cozum:** alis gereken arastirmada `best_bid IS NOT NULL` ile suz (ornek `fikir/veri.py::ilk_fiyat`); eski
+  donem icin toplayici satirlari (10 dk). Yeni satirlarda hic alis yoksa `_clob_rest_poll_once` ->
+  `_archive_clob_prices` zincirinde `parse_orderbook` ozeti geciyor mu bak (`tests/test_clob_rest_poll.py`).
+- **Ayri bosluk:** 2026-12-16 13:16 -> 2026-12-17 16:56 UTC bilgisayar uykudaydi (Kernel-Power 42); hicbir
+  toplayici yazmadi, bot calismadi.
 
 ---
 

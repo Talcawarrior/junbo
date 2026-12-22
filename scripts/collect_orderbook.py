@@ -30,6 +30,9 @@ from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 from utils.db_paths import get_data_dir, get_db_path  # noqa: E402
 
+# 2026-12-15: defter ozeti tek kaynak; botun REST yedegi (bot_loop._clob_rest_poll_once) de ayni ozeti yazar.
+from utils.orderbook_metrics import parse_orderbook  # noqa: E402
+
 # Paths: consolidated data root. Override with env for tests.
 DATA_DIR = Path(os.getenv("JUNBO_DATA_DIR", get_data_dir()))
 ROOT = Path(__file__).resolve().parent.parent
@@ -236,56 +239,10 @@ def fetch_orderbook(token_id: str | None) -> dict[str, Any] | None:
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
-            logger.warning("CLOB attempt %d/%d failed for token %s: %s", attempt, max_tries, token_id[:16], exc)
+            logger.warning("CLOB attempt %d/%d failed for token %s: %s", attempt, max_tries, str(token_id)[:16], exc)
             if attempt < max_tries:
                 time.sleep(3)
     return None
-
-
-def parse_orderbook(raw: dict[str, Any]) -> dict[str, float | None]:
-    """Parse raw CLOB orderbook response into depth metrics."""
-    bids = raw.get("bids", [])
-    asks = raw.get("asks", [])
-
-    bid_depth = 0.0
-    best_bid = None
-    for level in bids:
-        try:
-            price = float(level.get("price", 0))
-            size = float(level.get("size", 0))
-            if 0 < price < 1 and size > 0:
-                bid_depth += price * size
-                if best_bid is None or price > best_bid:
-                    best_bid = price
-        except (ValueError, TypeError):
-            continue
-
-    ask_depth = 0.0
-    best_ask = None
-    for level in asks:
-        try:
-            price = float(level.get("price", 0))
-            size = float(level.get("size", 0))
-            if 0 < price < 1 and size > 0:
-                ask_depth += price * size
-                if best_ask is None or price < best_ask:
-                    best_ask = price
-        except (ValueError, TypeError):
-            continue
-
-    spread = None
-    if best_bid is not None and best_ask is not None:
-        spread = best_ask - best_bid
-
-    return {
-        "bid_depth_usd": round(bid_depth, 2),
-        "ask_depth_usd": round(ask_depth, 2),
-        "best_bid": best_bid,
-        "best_ask": best_ask,
-        "spread": round(spread, 4) if spread is not None else None,
-        "num_bid_levels": len(bids),
-        "num_ask_levels": len(asks),
-    }
 
 
 def save_snapshot(

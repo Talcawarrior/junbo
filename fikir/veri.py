@@ -117,9 +117,13 @@ def ilk_fiyat(
     """
     if taraf not in ("YES", "NO"):
         raise ValueError(f"taraf YES|NO olmali: {taraf}")
+    # 2026-11-18 -> 2026-12-15 arasi bot arsivi satirlarinda alis yoktu (yalniz ask): NO icin alisi olan,
+    # YES icin satisi olan ilk goruntu secilir.
+    dolu = "best_bid IS NOT NULL" if taraf == "NO" else "best_ask IS NOT NULL"
     satir = ob.execute(
         "SELECT best_bid, best_ask, snapshot_time FROM orderbook_snapshots "
-        "WHERE market_id = ? AND snapshot_time >= ? AND snapshot_time <= ? ORDER BY snapshot_time LIMIT 1",
+        f"WHERE market_id = ? AND snapshot_time >= ? AND snapshot_time <= ? AND {dolu} "
+        "ORDER BY snapshot_time LIMIT 1",
         (str(market_id), _ob_zamani(an), _ob_zamani(an + timedelta(minutes=maks_dk))),
     ).fetchone()
     if satir is None:

@@ -63,7 +63,10 @@ class _Resp:
         self._ask = ask
 
     def json(self):
-        return {"asks": [{"price": str(self._ask), "size": "10"}, {"price": "0.99", "size": "5"}], "bids": []}
+        return {
+            "asks": [{"price": str(self._ask), "size": "10"}, {"price": "0.99", "size": "5"}],
+            "bids": [{"price": "0.38", "size": "5"}, {"price": "0.40", "size": "20"}],
+        }
 
 
 def test_rest_poll_reaches_network_archives_and_refreshes_prices(seeded, monkeypatch):
@@ -85,7 +88,11 @@ def test_rest_poll_reaches_network_archives_and_refreshes_prices(seeded, monkeyp
 
     hit = [u for u in urls if any(f"tok-{mid}" in u for mid in seeded)]
     assert len(hit) == len(seeded), "REST yedegi her acik market icin /book istegi atmali"
-    assert {str(m.id) for m, _ask in archived} >= set(seeded)
+    assert {str(m.id) for m, *_ in archived} >= set(seeded)
+    # 2026-12-15: yedek tam defteri cekiyor; alis tarafi da arsive gitmeli (onceden yalniz ask yaziliyordu)
+    kitaplar = [item[2] for item in archived if str(item[0].id) in seeded]
+    assert len(kitaplar) == len(seeded)
+    assert all(k["best_bid"] == 0.40 and k["best_ask"] == 0.42 and k["num_bid_levels"] == 2 for k in kitaplar)
     with get_session() as s:
         rows = s.query(WeatherMarket.id, WeatherMarket.yes_price).filter(WeatherMarket.id.in_(list(seeded))).all()
     assert all(abs(float(p) - 0.42) < 1e-9 for _id, p in rows), "yes_price canli ask ile tazelenmeli"
@@ -127,6 +134,56 @@ def test_archive_clob_prices_single_transaction_to_data_dir(tmp_path, monkeypatc
     assert [r[0] for r in rows] == ["m0", "m1", "m2"]
     assert {r[1] for r in rows} == {"0"}
     assert rows[0][2] == "2030-01-02 00:00:00"
+
+
+def test_archive_clob_prices_writes_bid_side_when_book_given(tmp_path, monkeypatch):
+    """REST yedeginin tam defteri: alis, derinlik ve seviye sayilari da yazilir (2026-12-15)."""
+    import bot_loop
+    from utils.orderbook_metrics import parse_orderbook
+
+    monkeypatch.setenv("JUNBO_DATA_DIR", str(tmp_path))
+    con = sqlite3.connect(tmp_path / "orderbook.db")
+    con.execute(
+        """CREATE TABLE orderbook_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            market_id TEXT, token_id TEXT, city TEXT, metric TEXT, target_date TEXT,
+            threshold REAL, bid_depth_usd REAL, ask_depth_usd REAL, best_bid REAL,
+            best_ask REAL, spread REAL, num_bid_levels INTEGER, num_ask_levels INTEGER,
+            snapshot_time TEXT, created_at TEXT
+        )"""
+    )
+    con.commit()
+    con.close()
+
+    wm = SimpleNamespace(
+        id="kitap", city="X", metric="temperature_max", target_date=datetime(2030, 1, 2), threshold=1.0
+    )
+    kitap = parse_orderbook({"bids": [{"price": "0.40", "size": "20"}], "asks": [{"price": "0.42", "size": "10"}]})
+    assert bot_loop._archive_clob_prices([(wm, 0.42, kitap), (wm, 0.43)]) == 2
+
+    con = sqlite3.connect(tmp_path / "orderbook.db")
+    rows = con.execute(
+        "SELECT token_id, best_bid, best_ask, bid_depth_usd, ask_depth_usd, spread, num_bid_levels, num_ask_levels "
+        "FROM orderbook_snapshots ORDER BY id"
+    ).fetchall()
+    con.close()
+    assert rows[0] == ("0", 0.40, 0.42, 8.0, 4.2, 0.02, 1, 1)
+    assert rows[1] == ("0", None, 0.43, None, None, None, None, None)  # yalniz fiyat (WS olayi)
+
+
+def test_parse_orderbook_best_levels_and_depth():
+    from utils.orderbook_metrics import parse_orderbook
+
+    m = parse_orderbook(
+        {
+            "bids": [{"price": "0.38", "size": "5"}, {"price": "0.40", "size": "20"}, {"price": "0", "size": "9"}],
+            "asks": [{"price": "0.99", "size": "5"}, {"price": "0.42", "size": "10"}, {"price": "x", "size": "1"}],
+        }
+    )
+    assert (m["best_bid"], m["best_ask"], m["spread"]) == (0.40, 0.42, 0.02)
+    assert (m["bid_depth_usd"], m["ask_depth_usd"]) == (9.9, 9.15)
+    assert (m["num_bid_levels"], m["num_ask_levels"]) == (3, 3)
+    assert parse_orderbook({})["best_bid"] is None
 
 
 @pytest.mark.asyncio

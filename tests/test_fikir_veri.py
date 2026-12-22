@@ -147,6 +147,30 @@ def test_ilk_fiyat_karar_anindan_sonraki_ilk_goruntu(ob):
     c.close()
 
 
+def test_ilk_fiyat_taraf_icin_dolu_kaydi_secer(tmp_path):
+    """Bot arsivinin yalniz-ask satiri NO dolumunu engellemez (2026-12-15: arsiv satirlarinda bid yoktu)."""
+    yol = tmp_path / "ob2.db"
+    c = sqlite3.connect(yol)
+    c.execute(
+        "CREATE TABLE orderbook_snapshots (id INTEGER PRIMARY KEY, market_id TEXT, best_bid REAL, best_ask REAL, "
+        "snapshot_time TEXT)"
+    )
+    c.executemany(
+        "INSERT INTO orderbook_snapshots (market_id, best_bid, best_ask, snapshot_time) VALUES (?, ?, ?, ?)",
+        [
+            ("n1", None, 0.30, "2026-12-01T12:01:00.000000+00:00"),  # bot arsivi: yalniz ask
+            ("n1", 0.25, 0.31, "2026-12-01T12:05:00.000000+00:00"),  # tam defter
+        ],
+    )
+    c.commit()
+    c.close()
+    ob = sqlite3.connect(yol)
+    an = datetime(2026, 12, 1, 12, 0)
+    assert veri.ilk_fiyat(ob, "n1", an, taraf="YES") == (0.30, datetime(2026, 12, 1, 12, 1, tzinfo=timezone.utc))
+    assert veri.ilk_fiyat(ob, "n1", an, taraf="NO") == (0.75, datetime(2026, 12, 1, 12, 5, tzinfo=timezone.utc))
+    ob.close()
+
+
 def test_metar_yalniz_sisteme_dusmus_gozlemler(bot):
     c = veri.bot_db()
     gozlem = veri.metar(c, "EGLC", datetime(2026, 12, 1), datetime(2026, 12, 2), an=datetime(2026, 12, 1, 13, 30))
