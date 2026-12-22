@@ -162,6 +162,29 @@ def _rebind_module_get_session():
     yield
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_backups():
+    """2026-12-22: testler canli bot.db'yi yedeklemez, gercek yedek klasorlerine yazmaz.
+
+    `config.settings` .env'i yukler; `.env` `JUNBO_DATA_DIR` yuzunden
+    `get_db_path()` testlerde de CANLI bot.db'yi verir (`live_bot_db` bunu
+    kullanir). `create_backup` onu kopyaliyordu: iki `TestDBProtection` testi
+    (yerel kopyayi siliyor, `JUNBO_OFFSITE_DIR` esini birakiyordu) ve
+    `with TestClient(app)` lifespan'indaki startup yedegi (gunde 1, ~2.4 GB).
+    Oturum kapsaminda, cunku modul kapsamli TestClient fixture'i fonksiyon
+    fixture'larindan once kurulur. `db_backup` gecici test DB'sini yedekler;
+    yedek ve startup marker'i onun yanina yazilir, offsite kapali. Yedek yolunu
+    test eden test kendi degerlerini monkeypatch ile verir.
+    """
+    import db_backup
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("JUNBO_BACKUP_DIR", raising=False)
+        mp.delenv("JUNBO_OFFSITE_DIR", raising=False)
+        mp.setattr(db_backup, "DB_PATH", _TMP_DB_PATH)
+        yield
+
+
 # ── Uretim makinesi kapisi (2026-11-23) ───────────────────────────────────
 # Bazi testler KODU degil uretim makinesinin DURUMUNU dogrular (canli bot.db
 # icerigi, WARP proxy). Bu testler baska ortamda (Cowork Linux VM, CI) "no such

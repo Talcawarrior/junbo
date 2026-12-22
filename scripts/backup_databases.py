@@ -2,6 +2,8 @@
 """Daily backup for bot.db, orderbook.db, actuals.db, and backtest.db.
 
 Creates timestamped copies in <JUNBO_DATA_DIR>/backups/ and purges old files.
+2026-12-22: JUNBO_BACKUP_DIR (.env) moves them to another disk (external D:);
+if that disk is not attached the run is skipped (exit 1, no run marker).
 
 2026-11-18: runs at most ONCE per UTC day (run marker) and keeps only the
 newest N copies per prefix (KEEP_LAST_BY_PREFIX). The task fires every 6 hours,
@@ -22,13 +24,16 @@ import sys as _sys
 from pathlib import Path as _Path
 
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
-from utils.db_paths import get_data_dir, get_db_path  # noqa: E402
+from utils.db_paths import get_backup_dir, get_data_dir, get_db_path  # noqa: E402
 
 # Paths: consolidated data root. Override with env for tests.
 DATA_DIR = Path(os.getenv("JUNBO_DATA_DIR", get_data_dir()))
 ROOT = Path(__file__).resolve().parent.parent
-BACKUP_DIR = Path(os.getenv("JUNBO_BACKUP_DIR", str(DATA_DIR / "backups")))
-BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+BACKUP_DIR = Path(get_backup_dir())
+try:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass  # 2026-12-22: harici disk takili degil; main() loglar ve cikar
 LOG_DIR = DATA_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -59,8 +64,8 @@ RETENTION_DAYS = 90  # uzun backtest icin 3 aylik backup (2026-08-11: 30 -> 90)
 # 2026-11-18: sayi bazli saklama -- SADECE bu script'in kendi dosyalari
 # (<prefix>_YYYYMMDD_HHMMSS.db). db_backup.py dosyalari (bot_startup_*,
 # bot_scheduled_*, bot_pre_test_*) kendi limitleriyle yonetilir, dokunulmaz.
-# bot=7: db_backup.py zaten 30 gunluk dogrulanmis bot_scheduled yedegi tutuyor;
-# ikinci bir 30'luk seri ~50 GB daha ederdi. Canli DB'ler tum gecmisi zaten
+# bot=7: db_backup.py zaten dogrulanmis bot_scheduled yedegi tutuyor (2026-12-22'den
+# beri 7); ikinci bir 30'luk seri ~50 GB daha ederdi. Canli DB'ler tum gecmisi zaten
 # tasidigi icin (append-only) uzun backtest yedege bagli degildir.
 KEEP_LAST_BY_PREFIX = {"bot": 7, "orderbook": 7, "backtest": 7, "actuals": 7}
 RUN_MARKER = DATA_DIR / ".last_backup_databases_run"
@@ -231,6 +236,13 @@ def main(argv: list[str] | None = None) -> None:
     if not args.force and _ran_today(today):
         logger.info("=== Backup skipped: already ran today (%s UTC); use --force ===", today)
         return
+    # 2026-12-22: yedek klasoru harici D: diskinde olabilir. Disk takili degilse
+    # kopya C:'ye yazilmaz; marker da yazilmaz -> data_watchdog sonra tekrar dener.
+    try:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.error("=== Backup skipped: backup dir unavailable (%s): %s ===", BACKUP_DIR, exc)
+        sys.exit(1)
     # Marker KOPYADAN ONCE: yarim kalan/hatali bir kosu her watchdog tick'inde
     # 7 GB'lik yeniden kopya tetiklemesin; sonraki deneme ertesi gun.
     try:

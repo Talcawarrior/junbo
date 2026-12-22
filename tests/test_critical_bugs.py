@@ -233,39 +233,61 @@ class TestDBProtection:
             assert before_size == after_size, f"Production DB size changed: {before_size} -> {after_size}"
 
     def test_backup_exists(self):
-        """data/backups/ en az 1 backup dosyasi icermeli."""
-        backup_dir = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            "data",
-            "backups",
-        )
-        if os.path.exists(backup_dir):
-            backups = [f for f in os.listdir(backup_dir) if f.endswith(".db")]
-            assert len(backups) >= 1, f"No backups found in {backup_dir}"
+        """Yedek klasoru en az 1 backup dosyasi icermeli.
 
-    def test_db_backup_function_works(self):
+        2026-12-22: yedekler `JUNBO_BACKUP_DIR` (.env, harici D:) klasorunde;
+        repo `data/backups` artik bot yedegi tutmaz. Klasor yoksa (D: takili
+        degil ya da baska makine) kontrol edilecek bir sey yoktur.
+        """
+        from dotenv import dotenv_values
+
+        from utils.db_paths import get_data_dir
+
+        repo = os.path.dirname(os.path.dirname(__file__))
+        configured = dotenv_values(os.path.join(repo, ".env")).get("JUNBO_BACKUP_DIR")
+        backup_dir = configured or os.path.join(get_data_dir(), "backups")
+        if not os.path.isdir(backup_dir):
+            pytest.skip(f"yedek klasoru yok: {backup_dir}")
+        backups = [f for f in os.listdir(backup_dir) if f.endswith(".db")]
+        assert len(backups) >= 1, f"No backups found in {backup_dir}"
+
+    @staticmethod
+    def _isolated_backup(tmp_path, monkeypatch):
+        """Gecici bir DB ve gecici yedek klasoru: canli bot.db KOPYALANMAZ.
+
+        2026-12-22: iki test eskiden canli bot.db'yi (~2.4 GB) yedekliyordu;
+        yerel kopyayi siliyor, offsite klasorune giden esini birakiyordu.
+        """
+        import sqlite3
+
+        import db_backup
+
+        db = tmp_path / "bot.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE t (x INTEGER)")
+        con.commit()
+        con.close()
+        monkeypatch.setattr(db_backup, "DB_PATH", str(db))
+        monkeypatch.setattr(db_backup, "BACKUP_DIR", str(tmp_path / "backups"))
+        return db_backup
+
+    def test_db_backup_function_works(self, tmp_path, monkeypatch):
         """db_backup.py create_backup fonksiyonu calismali."""
-        from db_backup import create_backup
-        import tempfile
+        db_backup = self._isolated_backup(tmp_path, monkeypatch)
+        backup_path = db_backup.create_backup("test")
+        assert backup_path is not None
+        assert os.path.exists(backup_path)
+        assert os.path.dirname(backup_path) == str(tmp_path / "backups")
 
-        with tempfile.TemporaryDirectory():
-            # Gecici dosyaya backup al
-            backup_path = create_backup("test")
-            assert backup_path is not None
-            assert os.path.exists(backup_path)
-            # Temizle
-            os.unlink(backup_path)
-
-    def test_reset_endpoint_has_backup(self):
+    def test_reset_endpoint_has_backup(self, tmp_path, monkeypatch):
         """Reset endpoint'i tetiklendiginde backup alinmali."""
         # Bu test sadece backup mekanizmasini dogrular
         # Gercek reset tetiklemez
-        from db_backup import create_backup
-
-        backup_path = create_backup("pre_reset_test")
+        db_backup = self._isolated_backup(tmp_path, monkeypatch)
+        backup_path = db_backup.create_backup("pre_reset_test")
         assert backup_path is not None
         assert os.path.exists(backup_path)
-        os.unlink(backup_path)
+        assert os.path.dirname(backup_path) == str(tmp_path / "backups")
 
 
 # ── 7. FEE RATE TUTARSIZLIGI ──────────────────────────────────────────

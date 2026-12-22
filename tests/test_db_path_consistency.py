@@ -38,9 +38,12 @@ def test_data_dir_is_db_parent():
     assert Path(get_data_dir()) == Path(get_db_path()).parent
 
 
-def test_backup_uses_configured_db_path():
+def test_backup_uses_configured_db_path(monkeypatch):
     import db_backup
 
+    # 2026-12-22: conftest `_no_real_backups` testlerde db_backup'i gecici test
+    # DB'sine baglar; burada uretimdeki gibi modul override'i yoktur.
+    monkeypatch.setattr(db_backup, "DB_PATH", None)
     assert Path(db_backup._db_path()) == Path(get_db_path())
     assert Path(db_backup._db_dir()) == Path(get_data_dir())
 
@@ -57,6 +60,7 @@ def test_paths_follow_runtime_config_swap(monkeypatch):
         bot_config.db_path = swapped
         import db_backup
 
+        monkeypatch.setattr(db_backup, "DB_PATH", None)  # uretimdeki gibi (conftest override'i yok)
         assert Path(activity_log_db_path()) == Path(swapped)
         assert Path(db_backup._db_path()) == Path(swapped)
         assert Path(db_backup._db_dir()) == Path(swapped).parent

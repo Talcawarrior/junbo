@@ -45,7 +45,7 @@ try:
 except Exception:  # pragma: no cover - fallback only when lib missing
     _HAVE_CRYPTO = False
 
-from utils.db_paths import get_db_path  # noqa: E402
+from utils.db_paths import get_backup_dir, get_db_path  # noqa: E402
 
 # Tests monkeypatch these module attributes; an empty value means
 # "resolve from the live config on every call".
@@ -73,7 +73,11 @@ def _backup_dir() -> str:
     override = BACKUP_DIR
     if override:
         return str(override)
-    return os.path.join(_db_dir(), "backups")
+    # Tests that only redirect the DB keep their backups next to it.
+    if DB_PATH or DB_DIR:
+        return os.path.join(_db_dir(), "backups")
+    # 2026-12-22: JUNBO_BACKUP_DIR (.env) -> yedekler harici D: diskinde.
+    return get_backup_dir()
 
 
 def _startup_marker() -> str:
@@ -83,7 +87,10 @@ def _startup_marker() -> str:
 # Keep a month of full-DB copies (gunde 1 scheduled backup -> ~30 gunluk
 # geri donus noktasi). Uzun backtest / felaket kurtarma icin 5 cok azdi
 # (2026-08-11 kullanici karari). 30 x ~210MB = ~6.3GB — disk dolu degilken uygun.
-MAX_BACKUPS = 30
+# 2026-12-22: 30 -> 7 (kullanici "Yedekleri duzelt"). bot.db 2.4 GB oldu; 30
+# scheduled kopya C:\JUNBO data\backups'ta 62 GB tutuyordu. Bir haftalik
+# geri donus noktasi tutulur; ayni sinir offsite klasorunde de gecerli.
+MAX_BACKUPS = 7
 # "startup" backup'lari her bot restartinda alinir (gun gelistirme surecinde
 # 20+ restart). 270MB x 30 = ~8GB birikiyordu. Startup backup'i GUNDE 1 kez
 # alinir (marker) — geri donus noktasi ayni, disk tasarrufu buyuk (2026-08-16).
@@ -176,9 +183,19 @@ def _discover_labels():
 
 
 def _primary_backups(directory, label):
-    """Sorted primary backup files (one per backup): .db or .db.enc."""
+    """Sorted primary backup files (one per backup): .db or .db.enc.
+
+    2026-12-22: `bot_pre_reset_*` glob'u `pre_reset_cli` ve `pre_reset_test`
+    dosyalarini da yakaliyordu; ada gore siralamada onlar "en yeni" sayildigi
+    icin `pre_reset` budamasi gercek reset oncesi yedegi siliyordu. Artik
+    yalnizca etiketi tam olarak `label` olan dosyalar sayilir.
+    """
     pattern = f"bot_{label}_*" if label else "bot_*"
-    primaries = [f for f in glob.glob(os.path.join(directory, pattern)) if f.endswith(".db") or f.endswith(".db.enc")]
+    primaries = [
+        f
+        for f in glob.glob(os.path.join(directory, pattern))
+        if (f.endswith(".db") or f.endswith(".db.enc")) and (not label or _label_of(f) == label)
+    ]
     return sorted(primaries)
 
 
@@ -313,7 +330,13 @@ def create_backup(label="auto"):
     # gunluk "scheduled" yedek zaten ayri alinir.
     if label == "startup":
         _mark_startup_backup()
-    os.makedirs(_backup_dir(), exist_ok=True)
+    try:
+        os.makedirs(_backup_dir(), exist_ok=True)
+    except OSError as exc:
+        # 2026-12-22: yedek klasoru harici D: diskinde olabilir. Disk takili
+        # degilse bot cokmez ve C: doldurulmaz: bu yedek atlanir.
+        print(f"WARNING: backup dir unavailable ({_backup_dir()}: {exc}), skipping backup")
+        return None
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_name = f"bot_{label}_{timestamp}.db"
     backup_path = os.path.join(_backup_dir(), backup_name)

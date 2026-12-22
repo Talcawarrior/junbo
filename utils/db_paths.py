@@ -5,6 +5,7 @@ precedence so callers can isolate their data without touching production:
 
   JUNBO_BOT_DB    -> explicit bot.db path
   JUNBO_DATA_DIR  -> directory holding bot.db and sibling DBs
+  JUNBO_BACKUP_DIR -> directory of the rotating DB backups (get_backup_dir)
 """
 
 from __future__ import annotations
@@ -45,3 +46,20 @@ def get_data_dir() -> str:
     if override:
         return str(override)
     return str(Path(get_db_path()).parent)
+
+
+def get_backup_dir() -> str:
+    """Directory of the rotating DB backups (db_backup.py, backup_databases.py).
+
+    2026-12-22: JUNBO_BACKUP_DIR (environment or .env) moves the backups to
+    another disk, e.g. the external D: drive, so they no longer fill the
+    data disk C:. Default: <data dir>/backups.
+    """
+    try:
+        import config.settings  # noqa: F401  (importing it loads .env)
+    except Exception:  # pragma: no cover - config is importable in this repo
+        pass
+    override = os.getenv("JUNBO_BACKUP_DIR")
+    if override:
+        return str(override)
+    return str(Path(get_data_dir()) / "backups")
