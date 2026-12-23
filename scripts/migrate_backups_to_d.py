@@ -63,6 +63,7 @@ STOP_WAIT_S = 5 * 60  # JunboBotWatchdog dakikada bir calisir
 UP_WAIT_S = 600
 GATE_TESTS = [
     "tests/test_backup_location.py",
+    "tests/test_backup_consistency.py",
     "tests/test_backup_mover.py",
     "tests/test_bot_watchdog_maintenance.py",
     "tests/test_backup_restore.py",

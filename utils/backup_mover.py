@@ -61,12 +61,16 @@ def _groups(paths) -> list[list[Path]]:
 
 
 def backup_files(directory: Path) -> list[Path]:
-    """Backup files (top level only) in a directory, sorted by name."""
+    """Backup files (top level only) in a directory, sorted by name.
+
+    Copies still being written (<name>.partial and its -journal, see
+    utils/sqlite_backup.py) are not backups yet (2026-12-23).
+    """
     seen: set[Path] = set()
     out: list[Path] = []
     for pattern in BACKUP_PATTERNS:
         for p in sorted(Path(directory).glob(pattern)):
-            if p.is_file() and p not in seen and not p.name.endswith(".partial"):
+            if p.is_file() and p not in seen and ".partial" not in p.name:
                 seen.add(p)
                 out.append(p)
     return sorted(out)

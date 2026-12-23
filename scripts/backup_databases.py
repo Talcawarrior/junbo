@@ -11,12 +11,22 @@ scripts/sync_backups.py moves them to D: once it is back.
 newest N copies per prefix (KEEP_LAST_BY_PREFIX). The task fires every 6 hours,
 so 3 of 4 runs are no-ops. Before: every run copied ~7 GB and kept 90 days
 (~28 GB/day on C:, disk full in ~5 days). Manual extra run: --force.
+
+2026-12-23 (user: "Yedek isini duzelt"): copies were raw shutil.copy2 of the
+live DBs. For a WAL DB (bot.db, backtest.db) that misses everything still in
+the -wal file (a test copy had no tables at all); orderbook.db is written by the
+bot every 5 s, so its raw copy mixed pages from different moments. Now
+utils.sqlite_backup.online_backup: one snapshot via the SQLite Online Backup
+API into <name>.partial, single-file journal mode, quick_check, then rename. A
+DB is skipped (and the run fails) when the target disk would be left with less
+than utils.sqlite_backup.MIN_FREE_MB free: the C: fallback must not fill the
+disk the live DBs live on.
 """
 
 import logging
 import os
 import re
-import shutil
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone, timedelta
@@ -35,6 +45,7 @@ from utils.db_paths import (  # noqa: E402
     resolve_backup_dir,
     same_dir,
 )
+from utils.sqlite_backup import NotEnoughSpace, online_backup, remove_stale_partials  # noqa: E402
 
 # Paths: consolidated data root. Override with env for tests.
 DATA_DIR = Path(os.getenv("JUNBO_DATA_DIR", get_data_dir()))
@@ -74,6 +85,10 @@ TIMEOUT = 180  # 3 minutes for file operations
 MAX_RETRIES = 5  # retry count on failure
 RETRY_DELAY = 60  # seconds between retries
 RETENTION_DAYS = 90  # uzun backtest icin 3 aylik backup (2026-08-11: 30 -> 90)
+# 2026-12-23: tutarli kopya (utils.sqlite_backup). orderbook.db (rollback journal)
+# kopyalanirken yazarlar bekler (7 GB ~1 dk); cok yavas bir diskte kilit saatlerce
+# surmesin: bu surede bitmezse o DB bu gece atlanir (tekrar denenmez).
+BACKUP_DEADLINE_S = 45 * 60
 
 # 2026-11-18: sayi bazli saklama -- SADECE bu script'in kendi dosyalari
 # (<prefix>_YYYYMMDD_HHMMSS.db). db_backup.py dosyalari (bot_startup_*,
@@ -109,13 +124,19 @@ def _parse_backup_ts(filename: str) -> datetime | None:
 
 
 def copy_with_retry(src: Path, dst: Path) -> bool:
-    """Copy file with retry logic."""
+    """Consistent SQLite copy (utils.sqlite_backup.online_backup) with retries.
+
+    2026-12-23: was shutil.copy2 (raw copy of a live WAL DB). A failed attempt
+    leaves nothing under the final name; a deadline or a full disk is not retried.
+    """
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            # Use copy2 to preserve metadata
-            shutil.copy2(str(src), str(dst))
+            online_backup(src, dst, deadline_s=BACKUP_DEADLINE_S)
             return True
-        except (OSError, IOError, shutil.Error) as exc:
+        except (TimeoutError, NotEnoughSpace) as exc:  # OSError alt siniflari: once yakalanmali
+            logger.error("Backup skipped for %s: %s", src.name, exc)
+            return False
+        except (OSError, sqlite3.Error) as exc:
             logger.warning(
                 "Attempt %d/%d failed copying %s -> %s: %s",
                 attempt,
@@ -146,6 +167,12 @@ def backup_once() -> dict[str, Any]:
     }
 
     logger.info("=== Backup started: %s ===", timestamp)
+    # Yarida kalan kopyalar (.partial, db_backup'inkiler dahil) kullanilan klasorde
+    # VE C: yedek klasorunde silinir: D: takili kaldikca C:'deki artigi baska bir
+    # sey silmez (tasiyici .partial'a dokunmaz).
+    for directory in dict.fromkeys((BACKUP_DIR, Path(get_fallback_backup_dir()))):
+        for stale in remove_stale_partials(directory, [f"{p}_" for p in KEEP_LAST_BY_PREFIX]):
+            logger.warning("Removed stale partial backup %s", stale)
 
     for src in SOURCE_DBS:
         if not src.exists():
@@ -155,7 +182,7 @@ def backup_once() -> dict[str, Any]:
 
         size_mb = get_size_mb(src)
         dst = BACKUP_DIR / f"{src.stem}_{timestamp}.db"
-
+        started = time.monotonic()
         success = copy_with_retry(src, dst)
         if success:
             results["backed_up"].append(
@@ -166,7 +193,7 @@ def backup_once() -> dict[str, Any]:
                 }
             )
             results["total_size_mb"] += size_mb
-            logger.info("  %s -> %s (%.2f MB)", src.name, dst.name, size_mb)
+            logger.info("  %s -> %s (%.2f MB, %.0f s)", src.name, dst.name, size_mb, time.monotonic() - started)
         else:
             results["failed"].append({"file": src.name, "reason": "copy_failed"})
 

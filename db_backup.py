@@ -20,6 +20,13 @@ consistent, self-contained ``.db`` file (WAL pages are folded in) and is safe
 to run while the bot is writing. Every backup is verified with
 ``PRAGMA integrity_check`` before it is kept.
 
+2026-12-23: the copy is written to ``<name>.partial`` and renamed only after
+the check (utils.sqlite_backup.online_backup). Before, a backup killed half
+way by a restart stayed under the final name with a hot -journal
+(bot_startup_20261222_203728: 1.15 GB instead of 2.35 GB) and counted as one of
+the kept backups; a backup that failed the check was kept too. Partial files
+untouched for an hour are removed before the next backup.
+
 Offsite protection (disaster recovery):
     Set the ``JUNBO_OFFSITE_DIR`` environment variable to mirror every backup
     to a second volume / network share. If ``JUNBO_BACKUP_KEY`` is also set,
@@ -52,6 +59,7 @@ from utils.db_paths import (  # noqa: E402
     get_fallback_backup_dir,
     resolve_backup_dir,
 )
+from utils.sqlite_backup import online_backup, remove_stale_partials  # noqa: E402
 
 # Tests monkeypatch these module attributes; an empty value means
 # "resolve from the live config on every call".
@@ -381,40 +389,18 @@ def create_backup(label="auto"):
         print(f"WARNING: {_db_path()} not found, skipping backup")
         return None
 
+    # 2026-12-23: oldurulen bir yedegin .partial artiklari (2.4 GB'a kadar) birikmesin.
+    for stale in remove_stale_partials(backup_dir, ["bot_"]):
+        print(f"NOTE: removed stale partial backup {os.path.basename(stale)}")
     try:
-        src = sqlite3.connect(_db_path())
-        try:
-            dst = sqlite3.connect(backup_path)
-            try:
-                src.backup(dst)
-                # Fold any WAL pages into the main file and switch the backup
-                # to rollback-journal mode so it is a single, self-contained,
-                # portable file (safe to copy/encrypt, no -wal/-shm needed).
-                dst.execute("PRAGMA journal_mode=DELETE")
-            finally:
-                dst.close()
-        finally:
-            src.close()
-
-        # Drop any leftover wal/shm artifacts from a previous raw-copy backup.
-        for ext in ("-wal", "-shm"):
-            p = backup_path + ext
-            if os.path.exists(p):
-                os.unlink(p)
-
-        if not _verify_sqlite(backup_path):
-            print(f"WARNING: backup integrity_check FAILED: {backup_name}")
-        else:
-            print(f"Backup created & verified: {backup_name}")
+        # Online Backup API -> <backup>.partial -> journal_mode=DELETE (tek dosya,
+        # -wal/-shm gerekmez) -> integrity_check -> yeniden adlandir. Hata olursa
+        # yarim dosya silinir; gercek adla yarim yedek kalmaz (2026-11-18 ve
+        # 2026-12-23 olaylari).
+        online_backup(_db_path(), backup_path, verify="integrity_check")
+        print(f"Backup created & verified: {backup_name}")
     except (sqlite3.Error, OSError) as exc:
         print(f"WARNING: backup failed ({exc}), skipping")
-        # 2026-11-18: yarim kalmis kopyayi (ve -journal) temizle - disk dolduruyordu.
-        for p in (backup_path, backup_path + "-journal", backup_path + "-wal", backup_path + "-shm"):
-            try:
-                if os.path.exists(p):
-                    os.unlink(p)
-            except OSError:
-                pass
         return None
 
     _prune_backups(label, directory=backup_dir, fallback=fallback)

@@ -31,22 +31,29 @@ def last_backup_date() -> str | None:
 
 
 def run_backup_once(label: str = "scheduled") -> str | None:
-    """Create a backup if one hasn't been taken today (UTC). Returns path or None."""
+    """Create a backup if none was attempted today. Returns path or None.
+
+    2026-12-23: the marker is written BEFORE the copy (as for the startup
+    backup and scripts/backup_databases.py). It used to be written only after
+    a success, and the settlement loop calls this every SETTLEMENT_INTERVAL
+    (120 s): a backup that kept failing (C: fallback full, a copy that fails
+    its check) was tried again every 2 minutes, each time writing up to a full
+    2.4 GB copy. A failed backup is now tried again the next day; the startup
+    backup and backup_databases.py also copy bot.db every day.
+    """
     today = _today_utc()
     if last_backup_date() == today:
         return None
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        with open(MARKER_PATH, "w", encoding="utf-8") as fh:
+            fh.write(today)
+    except OSError:
+        pass
 
     from db_backup import create_backup
 
-    path = create_backup(label)
-    if path is not None:
-        try:
-            os.makedirs(BACKUP_DIR, exist_ok=True)
-            with open(MARKER_PATH, "w", encoding="utf-8") as fh:
-                fh.write(today)
-        except OSError:
-            pass
-    return path
+    return create_backup(label)
 
 
 def run_backup_force(label: str = "manual") -> str | None:
