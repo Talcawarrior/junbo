@@ -229,6 +229,123 @@ class TestBlacklistRemoved:
         assert "ZGSZ" not in mp.METAR_PEAK_BLACKLIST
 
 
+class TestMetarRefetchPerCity:
+    """2026-12-23 (kullanici "Evet, duzelt"): bayat veride yeniden cekim KOVA basina 2x3 sn bekliyor ve
+    onbellekteki ayni veriyi okuyordu; yerel gunu bitmis sehirler de bekletiliyordu -> aksam turu ~30 dk,
+    "METAR poll timed out" + ust uste iki tur."""
+
+    @staticmethod
+    def _calistir(market_factory, fetch, offset):
+        """3 kovali (24/25/26) Tokyo turu; (kova id'leri, RJTT cagrilari, beklemeler, acilan betler, aktar)."""
+        from unittest.mock import patch
+
+        from database.db import get_session
+        from database.models import WeatherMarket
+
+        tgt = datetime.now(timezone.utc).replace(tzinfo=None)
+        ids = [
+            market_factory(
+                city="Tokyo",
+                city_code="RJTT",
+                metric="temperature_max",
+                market_type="RANGE",
+                threshold=k,
+                target_date=tgt,
+                yes_price=0.30,
+            )
+            for k in (24.0, 25.0, 26.0)
+        ]
+        cagri: list[dict] = []
+        uyku: list[float] = []
+        acilan: list[str] = []
+        aktar: list[float] = []
+
+        def _fetch(*args, **kwargs):
+            if args[0] != "RJTT":
+                return []
+            cagri.append(kwargs)
+            return fetch(len(cagri))
+
+        def _bet(*args):  # (session, market, peak)
+            if str(args[1].id) in ids:
+                acilan.append(str(args[1].id))
+            return None
+
+        with (
+            patch("scrapers.metar.fetch_metar_day", side_effect=_fetch),
+            patch("scrapers.metar.city_utc_offset", return_value=offset),
+            patch("scrapers.metar.archive_metar_observations", return_value=0),
+            patch("time.sleep", side_effect=uyku.append),
+            patch.object(mp, "collect_metar_archive", return_value=0),
+            patch.object(mp, "_avg_peak_hour", return_value=0.0),
+            patch.object(mp.bot_config.strategy, "metar_early_entry", True),
+            patch.object(mp, "_open_metar_bet", side_effect=_bet),
+            patch.object(mp, "_close_wrong_bucket_bets", side_effect=lambda _s, _c, _td, bucket: aktar.append(bucket)),
+        ):
+            try:
+                mp.run_metar_peak_bets()
+            finally:
+                # oturumun temp DB'si paylasilir: acik kova birakirsak sonraki testler onlara da bet acar
+                with get_session() as s:
+                    s.query(WeatherMarket).filter(WeatherMarket.id.in_(ids)).delete(synchronize_session=False)
+        return ids, cagri, uyku, acilan, aktar
+
+    def test_yerel_gun_asamasi(self):
+        def _e(metin):
+            return datetime.fromisoformat(metin).replace(tzinfo=timezone.utc).timestamp()
+
+        # Tokyo +9: 22 Aralik yerel gunu = 21 Ara 15:00 -> 22 Ara 15:00 UTC
+        assert mp._yerel_gun_asamasi("2026-12-22", 9.0, _e("2026-12-21T14:59:00")) == "baslamadi"
+        assert mp._yerel_gun_asamasi("2026-12-22", 9.0, _e("2026-12-21T15:00:00")) == "suruyor"
+        assert mp._yerel_gun_asamasi("2026-12-22", 9.0, _e("2026-12-22T14:59:00")) == "suruyor"
+        assert mp._yerel_gun_asamasi("2026-12-22", 9.0, _e("2026-12-22T15:00:00")) == "bitti"
+        # New York -5: 22 Aralik yerel gunu = 22 Ara 05:00 -> 23 Ara 05:00 UTC
+        assert mp._yerel_gun_asamasi("2026-12-22", -5.0, _e("2026-12-22T04:59:00")) == "baslamadi"
+        assert mp._yerel_gun_asamasi("2026-12-22", -5.0, _e("2026-12-23T04:59:00")) == "suruyor"
+
+    def test_gunu_bitmis_sehir_beklenmez_aktar_calisir(self, market_factory):
+        import time as _time
+
+        eski = [(int(_time.time()) - 3 * 3600, 24.0)]
+        _ids, cagri, uyku, acilan, aktar = self._calistir(market_factory, lambda _n: eski, offset=24.0)
+        assert len(cagri) == 1, "yalniz ilk paralel cekim; yeniden cekim yok"
+        assert uyku == [] and acilan == []
+        assert aktar and all(b == 24.0 for b in aktar), "yanlis kova kapatma gun bitince de calismali"
+
+    def test_bayat_sehir_turda_bir_kez_ve_onbelleksiz_cekilir(self, market_factory):
+        import time as _time
+
+        eski = [(int(_time.time()) - 2 * 3600, 24.0)]
+        _ids, cagri, uyku, acilan, _aktar = self._calistir(market_factory, lambda _n: eski, offset=0.0)
+        assert len(cagri) == 1 + 3, "3 kova icin toplam 3 deneme (eskiden kova basina 3)"
+        assert uyku == [3, 3]
+        assert all(k.get("force") is True for k in cagri[1:]), "yeniden cekim onbellegi atlamali"
+        assert acilan == []
+
+    def test_taze_veri_sehrin_tum_kovalarina_yansir(self, market_factory):
+        import time as _time
+
+        simdi = int(_time.time())
+        eski, taze = [(simdi - 7200, 24.0)], [(simdi - 7200, 24.0), (simdi - 60, 26.0)]
+        ids, cagri, uyku, acilan, _aktar = self._calistir(
+            market_factory, lambda n: eski if n == 1 else taze, offset=0.0
+        )
+        assert len(cagri) == 2 and uyku == []
+        assert acilan == [ids[2]], "bet taze zirvenin (26C) kovasina acilmali"
+
+    def test_gunu_baslamamis_sehir_yeniden_cekilmez(self, market_factory):
+        _ids, cagri, uyku, acilan, _aktar = self._calistir(market_factory, lambda _n: [], offset=-24.0)
+        assert len(cagri) == 1 and uyku == [] and acilan == []
+
+    def test_bos_ilk_cekim_bir_kez_onbelleksiz_yenilenir(self, market_factory):
+        import time as _time
+
+        taze = [(int(_time.time()) - 60, 25.0)]
+        ids, cagri, _uyku, acilan, _aktar = self._calistir(market_factory, lambda n: [] if n == 1 else taze, offset=0.0)
+        assert len(cagri) == 2 and cagri[1].get("force") is True
+        assert acilan == [ids[1]]
+
+
 class TestMetarPeakStaleRefresh:
     """2026-08-20 kullanici: "duzeltmeye calismadi" — bayat METAR gorunce
     pasif atlamak yerine DERHAL yeniden cekim denenir; taze veri gelirse

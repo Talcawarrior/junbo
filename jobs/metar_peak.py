@@ -428,6 +428,19 @@ def _open_metar_bet(session, market: WeatherMarket, peak_temp: float) -> Optiona
     return bet
 
 
+def _yerel_gun_asamasi(day: str, utc_offset_hours: float, now_epoch: float) -> str:
+    """Sehrin yerel `day` gunu `now_epoch` aninda hangi asamada: "baslamadi" | "suruyor" | "bitti".
+
+    O gune yeni gozlem yalnizca "suruyor" iken gelebilir (2026-12-23: aksam gunu bitmis Asya/Avrupa
+    sehirleri 00:00 UTC'ye kadar aday kaldigi icin her turda bosuna bekleniyordu).
+    """
+    bas = datetime(int(day[:4]), int(day[5:7]), int(day[8:10]), tzinfo=timezone.utc).timestamp()
+    bas -= utc_offset_hours * 3600.0
+    if now_epoch < bas:
+        return "baslamadi"
+    return "suruyor" if now_epoch < bas + 86400.0 else "bitti"
+
+
 def _merged_day_rows(
     city_code: str, day: str, utc_offset_hours: float, fresh: list[tuple[int, float]]
 ) -> list[tuple[int, float]]:
@@ -539,6 +552,7 @@ def run_metar_peak_bets() -> int:
     from scrapers.metar import fetch_metar_day, detect_peak
 
     opened = 0
+    tur_bas = time.monotonic()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     today = now.date().isoformat()
 
@@ -668,32 +682,34 @@ def run_metar_peak_bets() -> int:
         # 2026-08-20: bayat-METAR alarmi sehir-gun basina 1 kez (market basina
         # degil) — kullanici "islem yapmadi" sanmasin, log gurultusu olmasin.
         stale_logged: set[tuple[str, str]] = set()
+        # 2026-12-23 (kullanici "Evet, duzelt"): yeniden cekim sehir-gun icin TUR BASINA BIR KEZ ve cache'siz.
+        # Eskiden her KOVA icin 2x3 sn bekleniyordu ve cache okundugu icin aga hic cikilmiyordu: aksam 32
+        # sehir x 9 kova x 6 sn = ~30 dk'lik tur ("METAR poll timed out" + ust uste iki tur).
+        yeniden_cekilen: set[tuple[str, str]] = set()
         for m, day, utc_offset in candidates:
-            day_rows = metar_rows.get((m.city_code, day)) or []
+            key_sehir = (m.city_code, day)
+            day_rows = metar_rows.get(key_sehir) or []
+            # Yerel gunu baslamamis ya da bitmis sehre yeni gozlem GELMEZ: yeniden cekim/bekleme bosuna.
+            gun_suruyor = _yerel_gun_asamasi(day, utc_offset, time.time()) == "suruyor"
             if not day_rows:
                 # 2026-08-21 (A): ilk PARALEL fetch bos/hata dondu — sessiz
                 # atlamak yerine o sehrin METAR'ini DERHAL yeniden cek
                 # (aviationweather gecikmeli yayinlar; Buenos Aires 19 Agu
                 # 17:07->20:34 sessizligi buydu — hic deneme yoktu). Yeniden
                 # cekim de bos/basarisizsa sehir-gun basina 1 kez logla + atla.
-                _fresh = fetch_metar_day(m.city_code, day, utc_offset_hours=utc_offset)
-                if _fresh:
-                    archive_metar_observations(m.city_code, m.city or "", _fresh)
-                    _merged = _merged_day_rows(m.city_code, day, utc_offset, _fresh)
-                    if _merged:
-                        day_rows = _merged
-                    else:
-                        if (m.city_code, day) not in stale_logged:
-                            stale_logged.add((m.city_code, day))
-                            log_event(
-                                "bet_blocked", str(m.city), "METAR: ilk fetch bos, yeniden cekim de bos - yeni bet yok"
-                            )
-                        continue
-                else:
-                    if (m.city_code, day) not in stale_logged:
-                        stale_logged.add((m.city_code, day))
+                if gun_suruyor and key_sehir not in yeniden_cekilen:
+                    yeniden_cekilen.add(key_sehir)
+                    _fresh = fetch_metar_day(m.city_code, day, utc_offset_hours=utc_offset, force=True)
+                    if _fresh:
+                        archive_metar_observations(m.city_code, m.city or "", _fresh)
+                        day_rows = metar_rows[key_sehir] = _merged_day_rows(m.city_code, day, utc_offset, _fresh)
+                if not day_rows:
+                    if gun_suruyor and key_sehir not in stale_logged:
+                        stale_logged.add(key_sehir)
                         log_event(
-                            "bet_blocked", str(m.city), "METAR: ilk fetch bos, yeniden cekim basarisiz - yeni bet yok"
+                            "bet_blocked",
+                            str(m.city),
+                            "METAR: ilk fetch bos, yeniden cekim de bos/basarisiz - yeni bet yok",
                         )
                     continue
             # 2026-08-20 BAYAT VERI KORUMASI (Toronto 19 Agu: bayat seriyle
@@ -701,10 +717,7 @@ def run_metar_peak_bets() -> int:
             # gozlemleri gecikmeli yayinlayabiliyor. Son gozlem 45dk'dan eskiyse
             # kilit/bet ATLANIR — gecikme gecicidir, 30dk sonraki dongude taze
             # veri gelir (kullanici: "90 cok uzun, o zamana kadar bet acar").
-            import time as _time
-
-            key_stale = (m.city_code, day)
-            last_obs_age_min = (_time.time() - day_rows[-1][0]) / 60.0
+            last_obs_age_min = (time.time() - day_rows[-1][0]) / 60.0
             # 2026-08-20 kadans-bilgili esik: 60dk istasyonlarda 90dk,
             # 30dk istasyonlarda 45dk (saatlik istasyonlarda sahte alarm).
             stale_lim = _stale_threshold_min(session, m.city_code)
@@ -713,7 +726,7 @@ def run_metar_peak_bets() -> int:
             # — elimizdeki en iyi peak ile kapatmak guvenlidir (asla gozlenen
             # max'in USTUNDE kapatmayiz).
             stale_skip = False
-            if last_obs_age_min > stale_lim:
+            if last_obs_age_min > stale_lim and gun_suruyor and key_sehir not in yeniden_cekilen:
                 # 2026-08-20 kullanici: "duzeltmeye calismadi" — pasif atlamak
                 # yerine o sehrin METAR'ini DERHAL yeniden cekmeyi dene; taze
                 # veri gelirse bet mantigi devam eder, gelmezse YENI BET yok
@@ -721,31 +734,31 @@ def run_metar_peak_bets() -> int:
                 # 2026-08-21 (B): 1 deneme yerine 3 deneme, aralarda 3 sn
                 # bekleme — aviationweather tek cagriyi bayat donebiliyor;
                 # kisa retry taze gozlem gelmesine yetiyor.
-                _fresh_ok = False
+                # 2026-12-23: sonuc metar_rows'a yazilir -> sehrin diger kovalari ayni taze veriyi kullanir.
+                yeniden_cekilen.add(key_sehir)
                 for _attempt in range(3):
-                    _fresh = fetch_metar_day(m.city_code, day, utc_offset_hours=utc_offset)
+                    _fresh = fetch_metar_day(m.city_code, day, utc_offset_hours=utc_offset, force=True)
                     if _fresh:
                         archive_metar_observations(m.city_code, m.city or "", _fresh)
                         _merged = _merged_day_rows(m.city_code, day, utc_offset, _fresh)
-                        if _merged and (_time.time() - _merged[-1][0]) / 60.0 <= stale_lim:
-                            day_rows = _merged  # taze veri geldi — devam et
-                            _fresh_ok = True
-                            break
+                        if _merged and _merged[-1][0] >= day_rows[-1][0]:
+                            day_rows = metar_rows[key_sehir] = _merged
+                            last_obs_age_min = (time.time() - day_rows[-1][0]) / 60.0
+                            if last_obs_age_min <= stale_lim:
+                                break  # taze veri geldi — devam et
                     if _attempt < 2:
-                        _time.sleep(3)  # yeniden denemeden once kisa bekleme
-                if not _fresh_ok:
-                    stale_skip = True
-                    # 3 deneme de bayat/basarisiz: sehir-gun basina 1 kez logla
-                    if key_stale not in stale_logged:
-                        stale_logged.add(key_stale)
-                        from utils.activity_log import log_event as _le
-
-                        _le(
-                            "bet_blocked",
-                            str(m.city),
-                            f"BAYAT METAR: 3 yeniden cekim de bayat "
-                            f"({last_obs_age_min:.0f} dk >= {stale_lim:.0f}) - yeni bet yok",
-                        )
+                        time.sleep(3)  # yeniden denemeden once kisa bekleme
+            if last_obs_age_min > stale_lim:
+                stale_skip = True
+                # 3 deneme de bayat/basarisiz: sehir-gun basina 1 kez logla (gunu bitmis sehir normaldir)
+                if gun_suruyor and key_sehir not in stale_logged:
+                    stale_logged.add(key_sehir)
+                    log_event(
+                        "bet_blocked",
+                        str(m.city),
+                        f"BAYAT METAR: 3 yeniden cekim de bayat "
+                        f"({last_obs_age_min:.0f} dk >= {stale_lim:.0f}) - yeni bet yok",
+                    )
             # 2026-08-20 HIBRIT (kullanici onayi): sehir bazli gecmis ortalama
             # peak saati biliniyorsa, o saatten ONCE bet acilmaz (bekleme);
             # saat gelince cur_max'a ERKEN giris adayi olur (dusus beklenmez).
@@ -943,4 +956,11 @@ def run_metar_peak_bets() -> int:
         session.commit()
     if opened:
         logger.info("metar_peak: %d METAR-peak bet acildi", opened)
+    # 2026-12-23: tur suresi izlenir (metar_loop siniri 15 dk; aksamlari ~30 dk'ya cikmisti).
+    logger.info(
+        "metar_peak: tur bitti %.0f sn (%d kova, %d sehir yeniden cekildi)",
+        time.monotonic() - tur_bas,
+        len(candidates),
+        len(yeniden_cekilen),
+    )
     return opened

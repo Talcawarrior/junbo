@@ -354,3 +354,48 @@ class TestMetarPeakDailyCap:
             s.commit()
             n = _metar_bets_opened_today(s, today)
         assert n == 2, f"Bugun acilan 2 metar beti sayilmali (kapali olan da): {n}"
+
+
+class TestMetarFetchCache:
+    """2026-12-23: basarisiz cekim bos sonuc olarak 25 dk onbellekte kaliyor, "yeniden cekim" de ayni
+    onbellegi okuyordu (ilk cekim + 3 deneme = 1 ag istegi)."""
+
+    @staticmethod
+    def _kur(monkeypatch, *yanitlar):
+        import scrapers.metar as sm
+
+        istek: list[str] = []
+        kuyruk = list(yanitlar)
+
+        def _ag(icao, hours=30):
+            istek.append(icao)
+            return kuyruk.pop(0)
+
+        monkeypatch.setattr(sm, "_fetch_metar", _ag)
+        monkeypatch.setattr(sm, "_CACHE", {})
+        return sm, istek
+
+    @staticmethod
+    def _satir(saat, sicaklik):
+        return [(int(datetime(2026, 12, 22, saat, tzinfo=timezone.utc).timestamp()), sicaklik)]
+
+    def test_ag_hatasi_onbellege_alinmaz(self, monkeypatch):
+        sm, istek = self._kur(monkeypatch, None, self._satir(12, 9.0))
+        assert sm.fetch_metar_day("TST1", "2026-12-22") == []
+        assert sm.fetch_metar_day("TST1", "2026-12-22") == self._satir(12, 9.0)
+        assert len(istek) == 2
+
+    def test_force_onbellegi_atlar_ve_tazeler(self, monkeypatch):
+        sm, istek = self._kur(monkeypatch, self._satir(12, 9.0), self._satir(13, 10.0))
+        assert sm.fetch_metar_day("TST2", "2026-12-22") == self._satir(12, 9.0)
+        assert sm.fetch_metar_day("TST2", "2026-12-22") == self._satir(12, 9.0), "zorlanmadikca onbellek"
+        assert sm.fetch_metar_day("TST2", "2026-12-22", force=True) == self._satir(13, 10.0)
+        assert sm.fetch_metar_day("TST2", "2026-12-22") == self._satir(13, 10.0), "taze sonuc onbellege yazilmali"
+        assert len(istek) == 2
+
+    def test_force_basarisizsa_eski_iyi_veri_korunur(self, monkeypatch):
+        sm, istek = self._kur(monkeypatch, self._satir(12, 9.0), None)
+        sm.fetch_metar_day("TST3", "2026-12-22")
+        assert sm.fetch_metar_day("TST3", "2026-12-22", force=True) == []
+        assert sm.fetch_metar_day("TST3", "2026-12-22") == self._satir(12, 9.0)
+        assert len(istek) == 2

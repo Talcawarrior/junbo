@@ -30,8 +30,21 @@ HARDCODED_SNIPPETS = [
 ]
 
 
-def test_activity_log_uses_configured_db_path():
+def test_activity_log_uses_configured_db_path(monkeypatch):
+    monkeypatch.setattr("utils.activity_log._DB_PATH", "")  # conftest yonlendirmesi olmadan (uretim)
     assert Path(activity_log_db_path()) == Path(get_db_path())
+
+
+def test_suite_aktivite_akisini_canli_dbye_yazmaz():
+    """2026-12-23: JUNBO_DATA_DIR yuzunden suite canli activity_events/peak_watch'a yaziyordu."""
+    import tempfile
+
+    import utils.activity_log as activity_log
+
+    yol = Path(activity_log._db_path()).resolve()
+    assert yol.parent == Path(tempfile.gettempdir()).resolve(), yol
+    activity_log.log_event("bet_blocked", "Testville", "conftest yonlendirme testi")
+    assert any(e.get("detail") == "conftest yonlendirme testi" for e in activity_log.recent_events(5))
 
 
 def test_data_dir_is_db_parent():
@@ -49,6 +62,7 @@ def test_paths_follow_runtime_config_swap(monkeypatch):
     """The test harness swaps config.DB_PATH mid-suite; cached paths must not win."""
     monkeypatch.delenv("JUNBO_BOT_DB", raising=False)
     monkeypatch.delenv("JUNBO_DATA_DIR", raising=False)
+    monkeypatch.setattr("utils.activity_log._DB_PATH", "")  # conftest yonlendirmesi olmadan (uretim)
     from config.settings import bot_config
 
     old_path = bot_config.db_path

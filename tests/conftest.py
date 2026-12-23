@@ -78,6 +78,14 @@ def pytest_configure(config):
         import config.settings as cfg_mod
 
         cfg_mod.config.DB_PATH = _TMP_DB_PATH
+        # 2026-12-23: aktivite akisi (activity_events, peak_watch) yolunu get_db_path() ile cozer; .env'e
+        # JUNBO_DATA_DIR gelince (2026-11-18) bu yol config.DB_PATH'i gormeyip CANLI DB'ye gidiyordu ->
+        # her suite panoya sahte "bet_opened" / "BAYAT METAR" satirlari yaziyordu. Ayri dosya: test oturumu
+        # yazma kilidi tutarken log_event ayni DB'de satir basina 10 sn bekliyordu.
+        import utils.activity_log as activity_log
+
+        _fd, activity_log._DB_PATH = tempfile.mkstemp(suffix="_aktivite.db")
+        os.close(_fd)
         sys.modules.pop("database.db", None)
         sys.modules.pop("database.models", None)
         from database.db import init_db

@@ -252,19 +252,26 @@ def fetch_metar_live(icao: str) -> Optional[float]:
     return rows[-1][1]
 
 
-def fetch_metar_day(icao: str, day: str, utc_offset_hours: float = 0.0) -> list[tuple[int, float]]:
+def fetch_metar_day(icao: str, day: str, utc_offset_hours: float = 0.0, force: bool = False) -> list[tuple[int, float]]:
     """Bir YEREL gunun tum METAR gozlemlerini doner. Cache'li.
 
     day: 'YYYY-MM-DD'. 2026-08-19 kullanici: "NY cok batida nasil kitledi,
     bu dunun mu" — UTC gun filtresi yanlisti (NY icin UTC 00:00-04:00 =
     dunun yerel aksami; dunun peak'i bugunun kilidi saniliyordu). Artik
     pencere yerel gune gore kaydirilir: yerel 00:00 = UTC 00:00 - offset.
+
+    force=True: cache'i ATLA, agdan cek (bayat/bos veride yeniden cekim). 2026-12-23: yeniden cekim ayni
+    cache'i okudugu icin hic aga cikmiyordu. Basarisiz cekim cache'lenmez: tek ag hatasi sehri 25 dk kor
+    birakmasin, eldeki eski iyi veri de silinmesin.
     """
     cache_key = (icao, day, utc_offset_hours)
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
-    rows = _fetch_metar(icao, hours=HISTORY_HOURS) or []
+    if not force:
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
+    rows = _fetch_metar(icao, hours=HISTORY_HOURS)
+    if rows is None:
+        return []
     # YEREL gun bazinda filtrele
     day_rows = []
     for epoch, temp in rows:
