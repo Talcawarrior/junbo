@@ -5,7 +5,9 @@ precedence so callers can isolate their data without touching production:
 
   JUNBO_BOT_DB    -> explicit bot.db path
   JUNBO_DATA_DIR  -> directory holding bot.db and sibling DBs
-  JUNBO_BACKUP_DIR -> directory of the rotating DB backups (get_backup_dir)
+  JUNBO_BACKUP_DIR -> directory of the rotating DB backups (get_backup_dir);
+                      while it is missing, <data dir>/backups is used
+                      (resolve_backup_dir)
 """
 
 from __future__ import annotations
@@ -48,18 +50,61 @@ def get_data_dir() -> str:
     return str(Path(get_db_path()).parent)
 
 
+def _load_dotenv() -> None:
+    try:
+        import config.settings  # noqa: F401  (importing it loads .env)
+    except Exception:  # pragma: no cover - config is importable in this repo
+        pass
+
+
 def get_backup_dir() -> str:
     """Directory of the rotating DB backups (db_backup.py, backup_databases.py).
 
     2026-12-22: JUNBO_BACKUP_DIR (environment or .env) moves the backups to
     another disk, e.g. the external D: drive, so they no longer fill the
-    data disk C:. Default: <data dir>/backups.
+    data disk C:. Default: <data dir>/backups. See resolve_backup_dir for
+    what happens while that disk is unplugged.
     """
-    try:
-        import config.settings  # noqa: F401  (importing it loads .env)
-    except Exception:  # pragma: no cover - config is importable in this repo
-        pass
+    _load_dotenv()
     override = os.getenv("JUNBO_BACKUP_DIR")
     if override:
         return str(override)
+    return get_fallback_backup_dir()
+
+
+# 2026-12-22 (kullanici: "d her zaman takili degil, yokken c ye alinacak, varken,
+# oraya tasinacak"): JUNBO_BACKUP_DIR klasoru yoksa (harici disk takili degil)
+# yedek <veri>/backups'a (C:) yazilir ve orada etiket/prefix basina en fazla
+# FALLBACK_KEEP kopya tutulur (C: yine dolmasin). Disk takilinca
+# utils/backup_mover.sync_fallback_backups bunlari D:'ye tasir.
+FALLBACK_KEEP = 2
+
+
+def get_fallback_backup_dir() -> str:
+    """Backup directory on the data disk, used while JUNBO_BACKUP_DIR is missing."""
+    _load_dotenv()
     return str(Path(get_data_dir()) / "backups")
+
+
+def same_dir(a, b) -> bool:
+    return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+
+
+def resolve_backup_dir() -> tuple[str, bool]:
+    """(directory for a new backup, is_fallback).
+
+    The configured JUNBO_BACKUP_DIR is used only if it already EXISTS. On the
+    external disk it is created once by scripts/migrate_backups_to_d.py, so a
+    different drive that gets the same letter is never written to. Otherwise
+    the fallback <data dir>/backups is created and used. Raises OSError when
+    even the fallback cannot be created.
+    """
+    primary = get_backup_dir()
+    fallback = get_fallback_backup_dir()
+    if same_dir(primary, fallback):
+        os.makedirs(primary, exist_ok=True)
+        return primary, False
+    if os.path.isdir(primary):
+        return primary, False
+    os.makedirs(fallback, exist_ok=True)
+    return fallback, True

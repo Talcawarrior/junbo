@@ -2,8 +2,10 @@
 """Daily backup for bot.db, orderbook.db, actuals.db, and backtest.db.
 
 Creates timestamped copies in <JUNBO_DATA_DIR>/backups/ and purges old files.
-2026-12-22: JUNBO_BACKUP_DIR (.env) moves them to another disk (external D:);
-if that disk is not attached the run is skipped (exit 1, no run marker).
+2026-12-22: JUNBO_BACKUP_DIR (.env) moves them to another disk (external D:).
+While that folder is missing (disk unplugged) they go to <JUNBO_DATA_DIR>/backups
+(C:) and only FALLBACK_KEEP copies per prefix are kept there;
+scripts/sync_backups.py moves them to D: once it is back.
 
 2026-11-18: runs at most ONCE per UTC day (run marker) and keeps only the
 newest N copies per prefix (KEEP_LAST_BY_PREFIX). The task fires every 6 hours,
@@ -24,16 +26,28 @@ import sys as _sys
 from pathlib import Path as _Path
 
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
-from utils.db_paths import get_backup_dir, get_data_dir, get_db_path  # noqa: E402
+from utils.db_paths import (  # noqa: E402
+    FALLBACK_KEEP,
+    get_backup_dir,
+    get_data_dir,
+    get_db_path,
+    get_fallback_backup_dir,
+    resolve_backup_dir,
+    same_dir,
+)
 
 # Paths: consolidated data root. Override with env for tests.
 DATA_DIR = Path(os.getenv("JUNBO_DATA_DIR", get_data_dir()))
 ROOT = Path(__file__).resolve().parent.parent
+# 2026-12-22: main() klasoru resolve_backup_dir ile secer (D: yoksa C:). Harici
+# klasor burada OLUSTURULMAZ: ayni harfi alan baska bir diske yazilmasin.
 BACKUP_DIR = Path(get_backup_dir())
-try:
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-except OSError:
-    pass  # 2026-12-22: harici disk takili degil; main() loglar ve cikar
+FALLBACK = False  # True: D: yok, C: yedek klasorune yaziliyor (FALLBACK_KEEP siniri)
+if same_dir(BACKUP_DIR, get_fallback_backup_dir()):
+    try:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # main() resolve_backup_dir ile tekrar dener ve loglar
 LOG_DIR = DATA_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -201,6 +215,8 @@ def _prune_by_count() -> list[Path]:
     """Keep only the newest N files per prefix (this script's own naming only)."""
     deleted: list[Path] = []
     for prefix, keep in KEEP_LAST_BY_PREFIX.items():
+        if FALLBACK:
+            keep = min(keep, FALLBACK_KEEP)
         own = re.compile(rf"^{re.escape(prefix)}_\d{{8}}_\d{{6}}\.db$")
         files = sorted(f for f in BACKUP_DIR.glob(f"{prefix}_*.db") if own.match(f.name))
         for old in files[: max(0, len(files) - keep)]:
@@ -226,6 +242,7 @@ def _ran_today(today: str) -> bool:
 
 def main(argv: list[str] | None = None) -> None:
     """Main entry point (once per UTC day unless --force)."""
+    global BACKUP_DIR, FALLBACK
     import argparse
 
     parser = argparse.ArgumentParser(description="Daily database backup")
@@ -236,13 +253,22 @@ def main(argv: list[str] | None = None) -> None:
     if not args.force and _ran_today(today):
         logger.info("=== Backup skipped: already ran today (%s UTC); use --force ===", today)
         return
-    # 2026-12-22: yedek klasoru harici D: diskinde olabilir. Disk takili degilse
-    # kopya C:'ye yazilmaz; marker da yazilmaz -> data_watchdog sonra tekrar dener.
+    # 2026-12-22: yedek klasoru harici D: diskinde. Disk takili degilse C: yedek
+    # klasorune yazilir (prefix basina FALLBACK_KEEP); D: takilinca
+    # scripts/sync_backups.py tasir. C: de kullanilamazsa marker yazilmaz.
     try:
-        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        resolved, FALLBACK = resolve_backup_dir()
     except OSError as exc:
-        logger.error("=== Backup skipped: backup dir unavailable (%s): %s ===", BACKUP_DIR, exc)
+        logger.error("=== Backup skipped: backup dir unavailable: %s ===", exc)
         sys.exit(1)
+    BACKUP_DIR = Path(resolved)
+    if FALLBACK:
+        logger.warning(
+            "Backup dir %s missing (external disk unplugged?); using %s, keeping %d per prefix",
+            get_backup_dir(),
+            BACKUP_DIR,
+            FALLBACK_KEEP,
+        )
     # Marker KOPYADAN ONCE: yarim kalan/hatali bir kosu her watchdog tick'inde
     # 7 GB'lik yeniden kopya tetiklemesin; sonraki deneme ertesi gun.
     try:

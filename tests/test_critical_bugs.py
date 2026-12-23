@@ -236,8 +236,10 @@ class TestDBProtection:
         """Yedek klasoru en az 1 backup dosyasi icermeli.
 
         2026-12-22: yedekler `JUNBO_BACKUP_DIR` (.env, harici D:) klasorunde;
-        repo `data/backups` artik bot yedegi tutmaz. Klasor yoksa (D: takili
-        degil ya da baska makine) kontrol edilecek bir sey yoktur.
+        repo `data/backups` artik bot yedegi tutmaz. D: takili degilken yedekler
+        C: yedek klasorune (`<veri>/backups`) alinir: ikisinden birinde yedek
+        olmali. D: klasoru yoksa ve C:'de de yedek yoksa (D: takili degil, ilk
+        C: yedegi henuz alinmadi; ya da baska makine) kontrol edilecek bir sey yoktur.
         """
         from dotenv import dotenv_values
 
@@ -245,11 +247,14 @@ class TestDBProtection:
 
         repo = os.path.dirname(os.path.dirname(__file__))
         configured = dotenv_values(os.path.join(repo, ".env")).get("JUNBO_BACKUP_DIR")
-        backup_dir = configured or os.path.join(get_data_dir(), "backups")
+        fallback = os.path.join(get_data_dir(), "backups")
+        for directory in dict.fromkeys(filter(None, [configured, fallback])):
+            if os.path.isdir(directory) and any(f.endswith(".db") for f in os.listdir(directory)):
+                return
+        backup_dir = configured or fallback
         if not os.path.isdir(backup_dir):
-            pytest.skip(f"yedek klasoru yok: {backup_dir}")
-        backups = [f for f in os.listdir(backup_dir) if f.endswith(".db")]
-        assert len(backups) >= 1, f"No backups found in {backup_dir}"
+            pytest.skip(f"yedek klasoru yok (D: takili degil ya da baska makine): {backup_dir}")
+        pytest.fail(f"No backups found in {backup_dir}")
 
     @staticmethod
     def _isolated_backup(tmp_path, monkeypatch):

@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from utils import backup_mover
+
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "migrate_backups_to_d.py"
 _MOD_NAME = "migrate_backups_to_d_test"
 HOUR_AGO = time.time() - 3600
@@ -104,6 +106,8 @@ def layout(tmp_path, monkeypatch):
     env.parent.mkdir()
     env.write_bytes(b"DB_PATH=C:\\JUNBO data\\bot.db\r\nJUNBO_DATA_DIR=C:\\JUNBO data\r\n")
     monkeypatch.setenv("JUNBO_OFFSITE_DIR", str(offsite))
+    # Gercek diskin bos alani (testin gecici klasoru dolu C:'de olabilir) sonucu etkilemesin.
+    monkeypatch.setattr(backup_mover, "MIN_FREE_AFTER", 0)
     args = ["--src", str(src), "--dest", str(dest), "--env", str(env), "--yes", "--no-restart", "--skip-tests"]
     return src, dest, offsite, env, args
 
@@ -200,6 +204,25 @@ def test_blocked_destination_changes_nothing(mig, layout, tmp_path):
 
     assert _names(src) == set(SRC_FILES)
     assert env.read_bytes() == env_before
+
+
+def test_waits_for_the_watchdog_move_and_gives_up_without_changes(mig, layout, monkeypatch):
+    """Bekci gorevi (sync_backups) ayni klasoru tasiyorken betik beklemeli, hicbir sey degistirmemeli."""
+    src, dest, offsite, env, args = layout
+    env_before = env.read_bytes()
+    held = backup_mover.MoveLock(src)
+    assert held.acquire()
+    monkeypatch.setattr(mig, "LOCK_WAIT_S", 0)
+    try:
+        assert mig.main(args) == 1
+    finally:
+        held.release()
+
+    assert _names(src) == set(SRC_FILES)
+    assert _names(offsite) == set(OFFSITE_FILES)
+    assert env.read_bytes() == env_before
+    assert mig.main(args) == 0  # kilit birakilinca normal calisir
+    assert _names(src) == STAYS, "kilit dosyasi geride kalmamali"
 
 
 def test_set_env_var_keeps_bom_crlf_and_other_lines(mig, tmp_path):

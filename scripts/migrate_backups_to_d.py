@@ -13,8 +13,12 @@ Sira (yarida kalirsa yeniden calistir; yapilmis adimlar atlanir):
        kopyalari), C: yedek klasorunde ve JUNBO_OFFSITE_DIR'da,
      - tasinacak dosyalar ve hedef diskteki bos alan.
   4. Silinir, .env'e JUNBO_BACKUP_DIR yazilir, bot yeniden baslatilir (/api/restart).
-  5. Kalan yedekler tasinir: kopyala (.partial) -> boyut kontrolu -> yeniden adlandir
-     -> kaynagi sil. Son 10 dakikada degismis dosyalar (suren bir yedek) atlanir.
+  5. Kalan yedekler tasinir (utils/backup_mover.move_groups): kopyala (.partial) ->
+     boyut kontrolu -> yeniden adlandir -> kaynagi sil. Son 10 dakikada degismis
+     dosyalar (suren bir yedek) atlanir.
+Sonrasi (kullanici: "d her zaman takili degil, yokken c ye alinacak, varken, oraya
+tasinacak"): D: yokken yedekler yine C:'ye alinir (etiket/prefix basina 2) ve D:
+takilinca JunboDataWatchdog -> scripts/sync_backups.py onlari tasir.
 """
 
 from __future__ import annotations
@@ -35,24 +39,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import db_backup  # noqa: E402
-from utils.db_paths import get_data_dir  # noqa: E402
+from utils.backup_mover import GB, MoveLock, already_there, backup_files, move_groups, split_recent  # noqa: E402
+from utils.db_paths import FALLBACK_KEEP, get_data_dir  # noqa: E402
 
 DEFAULT_DEST = r"D:\JUNBO data\backups\gunluk"
 ENV_KEY = "JUNBO_BACKUP_DIR"
-# Yalniz yedek dosyalari tasinir; HEAT runner'in kucuk *.sqlite yedekleri ve
-# .last_backup_run isareti C:'de kalir.
-MOVE_PATTERNS = ("bot_*", "orderbook_*", "backtest_*", "actuals_*")
 # Testlerin canli bot.db'den aldigi kopyalar (GELISTIRICI_NOTLARI S33): hepsi silinir.
 TEST_LABELS = ("test", "pre_reset_test")
 SIDECARS = ("-wal", "-shm", "-journal", ".salt")
-RECENT_S = 600
 SPACE_MARGIN = 5 * 1024**3
-GB = 1024**3
-CHUNK = 16 * 1024 * 1024
+LOCK_WAIT_S = 30 * 60  # bekci gorevinin tasimasi (sync_backups) bitene kadar
 DOWN_WAIT_S = 45
 UP_WAIT_S = 600
 GATE_TESTS = [
     "tests/test_backup_location.py",
+    "tests/test_backup_mover.py",
     "tests/test_backup_restore.py",
     "tests/test_backup_retention.py",
     "tests/test_critical_bugs.py::TestDBProtection::test_db_backup_function_works",
@@ -95,11 +96,6 @@ def _victims(directory: Path) -> list[Path]:
     return out
 
 
-def _already_there(path: Path, dest: Path) -> bool:
-    target = dest / path.name
-    return target.exists() and target.stat().st_size == path.stat().st_size
-
-
 def _existing(path: Path) -> Path:
     while not path.exists() and path.parent != path:
         path = path.parent
@@ -122,17 +118,9 @@ class Plan:
         self.local_victims = _victims(src)
         self.offsite_victims = _victims(offsite) if offsite else []
         victim_files = {f for v in self.local_victims for f in _files_of(v)}
-        now = time.time()
-        self.moves: list[Path] = []
-        self.recent: list[Path] = []
-        seen: set[Path] = set()
-        for pattern in MOVE_PATTERNS:
-            for p in sorted(src.glob(pattern)):
-                if not p.is_file() or p in victim_files or p in seen or p.name.endswith(".partial"):
-                    continue
-                seen.add(p)
-                (self.recent if now - p.stat().st_mtime < RECENT_S else self.moves).append(p)
-        self.to_copy = sum(p.stat().st_size for p in self.moves if not _already_there(p, dest))
+        # Yalniz yedek dosyalari; HEAT runner'in *.sqlite'lari ve .last_backup_run C:'de kalir.
+        self.moves, self.recent = split_recent(p for p in backup_files(src) if p not in victim_files)
+        self.to_copy = sum(p.stat().st_size for p in self.moves if not already_there(p, dest))
 
     def freed_on_dest(self) -> int:
         """Bytes the deletions free on the destination drive."""
@@ -157,7 +145,7 @@ class Plan:
         print(f"\nTASINACAK: {len(self.moves)} dosya, {_gb(_size(self.moves))}")
         _print_groups(self.moves)
         if self.recent:
-            print(f"\nBU TURDA ATLANACAK (son {RECENT_S // 60} dakikada degisti, suren bir yedek olabilir):")
+            print("\nBU TURDA ATLANACAK (son 10 dakikada degisti, suren bir yedek olabilir):")
             for p in self.recent:
                 print(f"    {p.name}  {_gb(p.stat().st_size)}")
 
@@ -295,49 +283,6 @@ def _restart_bot(env_path: Path) -> str:
     return "bot yeniden basladi, API yanit veriyor"
 
 
-def _copy_with_progress(src: Path, dst: Path, size: int) -> None:
-    done, start, last = 0, time.time(), time.time()
-    with open(src, "rb") as fin, open(dst, "wb") as fout:
-        while True:
-            buf = fin.read(CHUNK)
-            if not buf:
-                break
-            fout.write(buf)
-            done += len(buf)
-            if time.time() - last >= 10 and size:
-                rate = done / max(time.time() - start, 1e-6) / 1e6
-                print(f"      %{done * 100 // size} ({rate:.0f} MB/sn)", flush=True)
-                last = time.time()
-    shutil.copystat(src, dst)
-
-
-def _move_all(moves: list[Path], dest: Path) -> tuple[int, list[str], bool]:
-    """Move files; stop at the first copy error (disk full or unplugged)."""
-    moved, errors = 0, []
-    for i, p in enumerate(moves, 1):
-        if not p.exists():
-            continue
-        size = p.stat().st_size
-        target = dest / p.name
-        print(f"  [{i}/{len(moves)}] {p.name}  {_gb(size)}", flush=True)
-        if not _already_there(p, dest):
-            tmp = target.with_name(target.name + ".partial")
-            try:
-                _copy_with_progress(p, tmp, size)
-                if tmp.stat().st_size != size:
-                    raise OSError("kopya boyutu kaynakla ayni degil")
-                os.replace(tmp, target)
-            except OSError as exc:
-                errors.append(f"{p.name}: kopyalanamadi ({exc})")
-                return moved, errors, True
-        try:
-            p.unlink()
-            moved += size
-        except OSError as exc:
-            errors.append(f"{p.name}: D:'ye kopyalandi ama C:'den silinemedi, acik olabilir ({exc})")
-    return moved, errors, False
-
-
 def _run_gate_tests() -> bool:
     print("Yedek testleri calisiyor...", flush=True)
     cmd = [sys.executable, "-m", "pytest", *GATE_TESTS, "-q", "-p", "no:cacheprovider"]
@@ -397,6 +342,26 @@ def main(argv=None) -> int:
         print("HATA: yedek testleri gecmedi. Hicbir sey degismedi; ciktiyi Claude'a gonder.")
         return 1
 
+    # Tasima kilidi: D: takiliyken bekci gorevinin tasimasiyla (sync_backups) cakismasin.
+    lock = MoveLock(src)
+    if not _acquire(lock):
+        print("HATA: baska bir yedek tasima 30 dakikadir suruyor. Hicbir sey degismedi; sonra tekrar calistir.")
+        return 1
+    lock.start_heartbeat()
+    try:
+        return _plan_and_run(args, src, dest, env_path, offsite)
+    finally:
+        lock.release()
+
+
+def _acquire(lock: MoveLock) -> bool:
+    if lock.acquire():
+        return True
+    print("Bekci gorevi su an yedek tasiyor; bitmesi bekleniyor (en fazla 30 dk)...", flush=True)
+    return _wait(lock.acquire, LOCK_WAIT_S, "tasima kilidi bekleniyor")
+
+
+def _plan_and_run(args, src: Path, dest: Path, env_path: Path, offsite: Path | None) -> int:
     # 3. Plan + onay
     plan = Plan(src, dest, offsite)
     print()
@@ -438,27 +403,30 @@ def main(argv=None) -> int:
 
     # 5. Tasi
     print(f"\nTasiniyor: {len(plan.moves)} dosya, {_gb(_size(p for p in plan.moves if p.exists()))}", flush=True)
-    moved, move_errors, stopped = _move_all(plan.moves, dest)
-    errors += move_errors
+    res = move_groups(plan.moves, dest, log=lambda msg: print(msg, flush=True))
+    errors += res.errors
+    skipped = [p for p in plan.recent + res.skipped_recent if p.exists()]
 
     # Ozet
     print("\nOZET")
-    print(f"  C:'de bosalan       : {_gb(freed_local + moved)}")
+    print(f"  C:'de bosalan       : {_gb(freed_local + res.moved_bytes)}")
     print(f"  C: bos alan         : {_gb(_free_bytes(src))} (once {_gb(c_free_before)})")
     print(f"  Hedef disk bos alan : {_gb(_free_bytes(dest))}")
     print(f"  Yeni yedek klasoru  : {dest}")
     print(f"  Bot                 : {restart}")
     print(f"  {dest} icerigi:")
     _print_groups(sorted(p for p in dest.iterdir() if p.is_file() and not p.name.endswith(".partial")))
-    if plan.recent:
-        print(f"  Atlanan {len(plan.recent)} dosya (yaziliyordu): birkac dakika sonra betigi tekrar calistir.")
+    if skipped:
+        print(f"  Atlanan {len(skipped)} dosya (yaziliyordu): D: takili kaldikca bekci gorevi birkac dakikada tasir.")
     if errors:
         print("  SORUNLAR:")
         for e in errors:
             print(f"    {e}")
-    if stopped:
-        print("  Tasima yarida durdu: diski kontrol edip betigi tekrar calistir (kaldigi yerden devam eder).")
-    print("  Not: D: takili degilken yedek alinmaz (bot calismaya devam eder); diski takili tut.")
+    if res.stopped:
+        print("  Tasima yarida durdu: diski kontrol et. Betigi tekrar calistirabilirsin; D: takiliyken bekci gorevi de")
+        print("  kalanlari kendisi tasir.")
+    print(f"  Not: D: takili degilken yedekler C:'ye alinir (her turden en yeni {FALLBACK_KEEP} kopya);")
+    print("  D: takilinca bekci gorevi (JunboDataWatchdog, 6 dk'da bir) onlari D:'ye tasir.")
     return 1 if errors else 0
 
 

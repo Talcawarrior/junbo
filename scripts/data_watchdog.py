@@ -9,6 +9,7 @@ KENDI kendine baslatir (kullanici mudahalesi gerekmez):
   - actuals (actuals.db)       : son kayit > 7 saat -> collect_actuals.py
   - backtest.db sync           : son sync > 7 saat -> sync_backtest_db.py
   - backups                    : gunluk yedek marker'i > 26 saat -> backup_databases.py
+  - yedek tasima (2026-12-22)  : D: yokken C:'ye alinan yedek var ve D: takili -> sync_backups.py
 
 Ayrica her 15 dakikada bir Task Scheduler gorev durumlarini kontrol eder;
 bir gorev disabled olduysa yeniden enable eder (kendi kendini duzeltir).
@@ -85,6 +86,26 @@ def db_max_age(db_path: str, table: str, time_col: str) -> float | None:
     except Exception as e:  # noqa: BLE001
         log(f"DB CHECK FAIL {db_path}.{table}: {e}")
         return None
+
+
+def _sync_backups_if_pending() -> None:
+    """D: (JUNBO_BACKUP_DIR) yokken C:'ye alinan yedekleri, D: takiliysa tasit.
+
+    2026-12-22 kullanici: "d her zaman takili degil, yokken c ye alinacak,
+    varken, oraya tasinacak". Bekleyen yoksa ya da D: yoksa yalniz log yazar.
+    """
+    try:
+        from utils.backup_mover import pending_fallback_files
+
+        pending = pending_fallback_files()
+    except Exception as e:  # noqa: BLE001
+        log(f"BACKUP SYNC check failed: {e}")
+        return
+    if not pending:
+        log("BACKUP SYNC ok (C:'de tasinacak yedek yok ya da D: takili degil)")
+        return
+    log(f"BACKUP SYNC: C:'de {len(pending)} yedek dosyasi -> D:'ye tasiniyor")
+    run_script(r"scripts\sync_backups.py")
 
 
 def run_script(rel_path: str) -> bool:
@@ -237,6 +258,10 @@ def main() -> None:
     else:
         reason = "ran today" if _maintained_today else f"outside 02-04 UTC window (hour={_now_hour})"
         log(f"DBMAINT ok (skipped -- {reason})")
+
+    # 8) Yedek tasima (2026-12-22) -- EN SONDA: uzun surebilir (sync_backups
+    # yeni dosyaya en fazla 8 dk baslar; gorev siniri 30 dk), diger adimlari bekletmez.
+    _sync_backups_if_pending()
 
 
 if __name__ == "__main__":

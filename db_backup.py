@@ -45,7 +45,13 @@ try:
 except Exception:  # pragma: no cover - fallback only when lib missing
     _HAVE_CRYPTO = False
 
-from utils.db_paths import get_backup_dir, get_db_path  # noqa: E402
+from utils.db_paths import (  # noqa: E402
+    FALLBACK_KEEP,
+    get_backup_dir,
+    get_db_path,
+    get_fallback_backup_dir,
+    resolve_backup_dir,
+)
 
 # Tests monkeypatch these module attributes; an empty value means
 # "resolve from the live config on every call".
@@ -69,15 +75,32 @@ def _db_dir() -> str:
     return os.path.dirname(_db_path())
 
 
+def _resolve_dir() -> tuple[str, bool]:
+    """(backup directory, is_fallback); creates the directory. Raises OSError."""
+    override = BACKUP_DIR
+    if override:
+        os.makedirs(str(override), exist_ok=True)
+        return str(override), False
+    # Tests that only redirect the DB keep their backups next to it.
+    if DB_PATH or DB_DIR:
+        directory = os.path.join(_db_dir(), "backups")
+        os.makedirs(directory, exist_ok=True)
+        return directory, False
+    # 2026-12-22: JUNBO_BACKUP_DIR (.env) harici D: diskinde. Klasor yoksa
+    # (disk takili degil) <veri>/backups (C:) kullanilir; D: takilinca
+    # utils/backup_mover oradakileri D:'ye tasir.
+    return resolve_backup_dir()
+
+
 def _backup_dir() -> str:
+    """Directory to read backups from (list, restore); nothing is created."""
     override = BACKUP_DIR
     if override:
         return str(override)
-    # Tests that only redirect the DB keep their backups next to it.
     if DB_PATH or DB_DIR:
         return os.path.join(_db_dir(), "backups")
-    # 2026-12-22: JUNBO_BACKUP_DIR (.env) -> yedekler harici D: diskinde.
-    return get_backup_dir()
+    primary = get_backup_dir()
+    return primary if os.path.isdir(primary) else get_fallback_backup_dir()
 
 
 def _startup_marker() -> str:
@@ -175,9 +198,9 @@ def _label_of(filename):
     return "_".join(label_parts) if label_parts else "auto"
 
 
-def _discover_labels():
+def _discover_labels(directory=None):
     labels = set()
-    for f in glob.glob(os.path.join(_backup_dir(), "bot_*.db")):
+    for f in glob.glob(os.path.join(directory or _backup_dir(), "bot_*.db")):
         labels.add(_label_of(f))
     return labels
 
@@ -200,16 +223,17 @@ def _primary_backups(directory, label):
 
 
 def _delete_backup(primary):
-    os.unlink(primary)
-    if primary.endswith(".db.enc"):
-        salt = primary + ".salt"
-        if os.path.exists(salt):
-            os.unlink(salt)
-    else:
-        for ext in ("-wal", "-shm"):
-            p = primary + ext
-            if os.path.exists(p):
-                os.unlink(p)
+    # 2026-12-22: ayni klasoru baska bir surec (yedek tasima, ikinci budama) da
+    # temizliyor olabilir; zaten silinmis dosya hata degildir. Acik (kopyalanan)
+    # dosya silinemezse budama yedegi bozmaz: uyari, sonraki turda tekrar.
+    sidecars = (".salt",) if primary.endswith(".db.enc") else ("-wal", "-shm")
+    for p in (primary, *(primary + ext for ext in sidecars)):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"WARNING: could not delete old backup {os.path.basename(p)}: {exc}")
 
 
 # 2026-11-18: bot.db 1.7 GB'a cikti; label basina 30 kopya = ~51 GB.
@@ -218,21 +242,26 @@ def _delete_backup(primary):
 MAX_BACKUPS_BY_LABEL = {"startup": 3}
 
 
-def _prune_dir(directory, label):
+def _prune_dir(directory, label, keep_cap=None):
     """Keep only the newest N backups for a label in a directory."""
     primaries = _primary_backups(directory, label)
     keep = MAX_BACKUPS_BY_LABEL.get(label, MAX_BACKUPS)
+    if keep_cap is not None:
+        keep = min(keep, keep_cap)
     for old in primaries[: max(0, len(primaries) - keep)]:
         _delete_backup(old)
 
 
-def _prune_backups(label=None):
-    """Keep only the newest MAX_BACKUPS local backups, scoped per label."""
-    if label:
-        _prune_dir(_backup_dir(), label)
-    else:
-        for lbl in _discover_labels():
-            _prune_dir(_backup_dir(), lbl)
+def _prune_backups(label=None, directory=None, fallback=None):
+    """Keep only the newest MAX_BACKUPS local backups, scoped per label.
+
+    2026-12-22: C: yedek klasoru (D: yokken) etiket basina FALLBACK_KEEP ile sinirli.
+    """
+    if directory is None:
+        directory, fallback = _resolve_dir()
+    cap = FALLBACK_KEEP if fallback else None
+    for lbl in [label] if label else _discover_labels(directory):
+        _prune_dir(directory, lbl, keep_cap=cap)
 
 
 def _shutil_copy(src, dst):
@@ -330,21 +359,23 @@ def create_backup(label="auto"):
     # gunluk "scheduled" yedek zaten ayri alinir.
     if label == "startup":
         _mark_startup_backup()
+    # 2026-12-22: klasor bir kez cozulur (D: yedek sirasinda takilip cikarilabilir).
+    # D: yoksa C: yedek klasoru; o da olusturulamazsa yedek atlanir, bot cokmez.
     try:
-        os.makedirs(_backup_dir(), exist_ok=True)
+        backup_dir, fallback = _resolve_dir()
     except OSError as exc:
-        # 2026-12-22: yedek klasoru harici D: diskinde olabilir. Disk takili
-        # degilse bot cokmez ve C: doldurulmaz: bu yedek atlanir.
-        print(f"WARNING: backup dir unavailable ({_backup_dir()}: {exc}), skipping backup")
+        print(f"WARNING: backup dir unavailable ({exc}), skipping backup")
         return None
+    if fallback:
+        print(f"NOTE: {get_backup_dir()} yok (harici disk takili degil?); yedek C: klasorune: {backup_dir}")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_name = f"bot_{label}_{timestamp}.db"
-    backup_path = os.path.join(_backup_dir(), backup_name)
+    backup_path = os.path.join(backup_dir, backup_name)
     # Avoid collisions if two backups land in the same microsecond.
     suffix = 0
     while os.path.exists(backup_path):
         suffix += 1
-        backup_path = os.path.join(_backup_dir(), f"bot_{label}_{timestamp}_{suffix}.db")
+        backup_path = os.path.join(backup_dir, f"bot_{label}_{timestamp}_{suffix}.db")
 
     if not os.path.exists(_db_path()):
         print(f"WARNING: {_db_path()} not found, skipping backup")
@@ -386,7 +417,7 @@ def create_backup(label="auto"):
                 pass
         return None
 
-    _prune_backups(label)
+    _prune_backups(label, directory=backup_dir, fallback=fallback)
     mirror_offsite(backup_path)
     return backup_path
 
