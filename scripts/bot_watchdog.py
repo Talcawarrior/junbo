@@ -8,6 +8,10 @@ up across reboots, wake-from-sleep, clean exits and accidental disables:
   2. Heartbeat check: if logs/bot.log has not been written for
      HEARTBEAT_TIMEOUT seconds while the service is RUNNING, the process is
      assumed frozen and the service is restarted.
+  3. 2026-12-23 maintenance flag (<data>/.bot_maintenance): while it is fresh
+     the service is stopped and NOT restarted (no admin rights needed by the
+     maintenance script). Its owner touches it every minute; a flag older
+     than MAINT_STALE is ignored, so the bot comes back if the owner dies.
 
 Logs to logs/watchdog.log (append). Safe to run on every tick.
 """
@@ -30,6 +34,12 @@ DATA_WATCHDOG_STALE = 15 * 60  # seconds
 # 17:59'daki collect_orderbook 19 dk). Gorev Running iken log yasi bu esige
 # kadar normaldir (gorev ExecutionTimeLimit 30 dk + 6 dk aralik + pay).
 DATA_WATCHDOG_HUNG = 40 * 60  # seconds
+# 2026-12-23 (kullanici: "botu durdur kopyayi yap, orijinal ve kopyayi karsilastir
+# OK se orijinali sil"): scripts/migrate_backups_to_d.py yedekleri tasirken bu
+# bayragi tutar (utils/backup_mover.MoveLock, dakikada bir tazelenir). Gorev
+# devre disi birakmak ise yaramaz: data_watchdog onu 6 dk icinde geri acar.
+MAINT_FLAG = os.path.join(DATA_ROOT, ".bot_maintenance")
+MAINT_STALE = 15 * 60  # seconds (utils/backup_mover.LOCK_STALE_S)
 
 
 def log(msg: str) -> None:
@@ -62,8 +72,27 @@ def service_state() -> str:
     return "UNKNOWN"
 
 
+def _maintenance_note():
+    """First line of a fresh maintenance flag, else None (missing or stale)."""
+    try:
+        if time.time() - os.path.getmtime(MAINT_FLAG) > MAINT_STALE:
+            return None
+        with open(MAINT_FLAG, encoding="utf-8", errors="replace") as f:
+            return f.readline().strip()[:120] or "bakim"
+    except OSError:
+        return None
+
+
 def ensure_running() -> None:
     state = service_state()
+    note = _maintenance_note()
+    if note is not None:
+        if "STOPPED" in state:
+            log(f"MAINTENANCE ({note}) - {SERVICE} stopped, not restarting")
+        else:
+            log(f"MAINTENANCE ({note}) - stopping {SERVICE} (state={state})")
+            _run(["net", "stop", SERVICE])
+        return
     if "RUNNING" in state:
         if os.path.exists(BOT_LOG):
             age = time.time() - os.path.getmtime(BOT_LOG)

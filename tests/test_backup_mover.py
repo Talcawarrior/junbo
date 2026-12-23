@@ -118,7 +118,7 @@ def test_sources_are_kept_until_the_whole_backup_is_copied(tmp_path, monkeypatch
     def fail_on_wal(s, d, size, log):
         if s.name.endswith("-wal"):
             raise OSError("disk cikarildi")
-        real_copy(s, d, size, log)
+        return real_copy(s, d, size, log)
 
     monkeypatch.setattr(bm, "_copy_with_progress", fail_on_wal)
 
@@ -139,7 +139,7 @@ def test_backup_pruned_during_the_move_is_skipped_not_an_error(tmp_path, monkeyp
         if s.name in SINGLE:
             s.unlink()  # bot sonraki yedekte budadi
             raise FileNotFoundError(s)
-        real_copy(s, d, size, log)
+        return real_copy(s, d, size, log)
 
     monkeypatch.setattr(bm, "_copy_with_progress", copy_then_vanish)
 
@@ -148,6 +148,66 @@ def test_backup_pruned_during_the_move_is_skipped_not_an_error(tmp_path, monkeyp
     assert res.errors == [] and not res.stopped
     assert _names(dest) == set(GROUP)
     assert _names(src) == set()
+
+
+def test_corrupt_copy_is_caught_and_the_original_kept(tmp_path, monkeypatch):
+    """Kopya tekrar okununca orijinalle ayni degilse orijinal SILINMEZ, bozuk kopya kalmaz."""
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    _make(src, {**GROUP, **SINGLE})
+    dest.mkdir()
+    real_copy = bm._copy_with_progress
+
+    def flip_a_byte(s, d, size, log):
+        digest = real_copy(s, d, size, log)
+        if s.name in SINGLE:  # USB yazarken bir bayt bozuldu
+            data = bytearray(d.read_bytes())
+            data[0] ^= 0xFF
+            d.write_bytes(bytes(data))
+        return digest
+
+    monkeypatch.setattr(bm, "_copy_with_progress", flip_a_byte)
+
+    res = bm.move_groups(bm.backup_files(src), dest, log=None)
+
+    assert res.stopped and "ayni degil" in res.errors[0]
+    assert (src / "orderbook_20261201_031500.db").exists(), "orijinal silinmemeli"
+    assert not (dest / "orderbook_20261201_031500.db").exists()
+    assert not (dest / "orderbook_20261201_031500.db.partial").exists()
+    assert _names(dest) == set(GROUP) and res.verified_files == len(GROUP)
+
+
+def test_same_size_but_different_copy_on_destination_is_replaced(tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    _make(src, SINGLE)
+    dest.mkdir()
+    (dest / "orderbook_20261201_031500.db").write_bytes(b"z" * 70)  # boyut ayni, icerik farkli
+
+    res = bm.move_groups(bm.backup_files(src), dest, log=None)
+
+    assert res.errors == []
+    assert (dest / "orderbook_20261201_031500.db").read_bytes() == b"o" * 70
+    assert _names(src) == set()
+
+
+def test_original_changed_during_the_copy_is_not_deleted(tmp_path, monkeypatch):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    _make(src, SINGLE)
+    dest.mkdir()
+    real_copy = bm._copy_with_progress
+
+    def copy_then_touch(s, d, size, log):
+        digest = real_copy(s, d, size, log)
+        with open(s, "ab") as f:  # biri orijinale yazdi
+            f.write(b"+")
+        return digest
+
+    monkeypatch.setattr(bm, "_copy_with_progress", copy_then_touch)
+
+    res = bm.move_groups(bm.backup_files(src), dest, log=None)
+
+    assert (src / "orderbook_20261201_031500.db").exists(), "degisen orijinal silinmemeli"
+    assert {p.name for p in res.skipped_recent} == set(SINGLE)
+    assert res.moved_files == 0
 
 
 def test_copy_error_stops_and_keeps_sources(tmp_path):

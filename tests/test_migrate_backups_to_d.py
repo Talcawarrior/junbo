@@ -4,6 +4,13 @@ Betik dosya siler; bu testler yalnizca beklenen dosyalarin silindigini, kalanlar
 eksiksiz tasindigini, yer yetmezse hicbir seyin degismedigini ve yarida kalan
 tasimanin tekrar calistirmada tamamlandigini dogrular. Ag yok: bot API'si yerel
 sahte sunucudur.
+
+2026-12-23 (kullanici: "botu durdur kopyayi yap, orijinal ve kopyayi karsilastir
+OK se orijinali sil"): betik botu bakim bayragiyla durdurur. Testler GERCEK
+JunboBot servisine ve bot API'sine dokunmaz: `mig` fixture'i servis/API
+cagrilarini hata veren sahtelerle degistirir, bayrak gecici klasore yazilir
+(uretimde .env JUNBO_DATA_DIR'i C:\\JUNBO data'ya ayarlar ve oradaki bayrak
+canli botu durdurur).
 """
 
 from __future__ import annotations
@@ -86,11 +93,17 @@ def _names(directory: Path) -> set[str]:
 
 
 @pytest.fixture
-def mig():
+def mig(monkeypatch):
     spec = importlib.util.spec_from_file_location(_MOD_NAME, SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[_MOD_NAME] = mod
     spec.loader.exec_module(mod)
+
+    def _no_real_bot(*args, **kwargs):
+        raise AssertionError("test gercek JunboBot servisine / bot API'sine dokunmamali")
+
+    for name in ("_bot_state", "_net_stop", "_status_ok"):
+        monkeypatch.setattr(mod, name, _no_real_bot)
     yield mod
     sys.modules.pop(_MOD_NAME, None)
 
@@ -106,6 +119,7 @@ def layout(tmp_path, monkeypatch):
     env.parent.mkdir()
     env.write_bytes(b"DB_PATH=C:\\JUNBO data\\bot.db\r\nJUNBO_DATA_DIR=C:\\JUNBO data\r\n")
     monkeypatch.setenv("JUNBO_OFFSITE_DIR", str(offsite))
+    monkeypatch.setenv("JUNBO_DATA_DIR", str(src.parent))  # bakim bayragi buraya, canli veri klasorune degil
     # Gercek diskin bos alani (testin gecici klasoru dolu C:'de olabilir) sonucu etkilemesin.
     monkeypatch.setattr(backup_mover, "MIN_FREE_AFTER", 0)
     args = ["--src", str(src), "--dest", str(dest), "--env", str(env), "--yes", "--no-restart", "--skip-tests"]
@@ -258,15 +272,11 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _server(port: int, calls: list, restart_code: int = 200) -> ThreadingHTTPServer:
+def _server(port: int, calls: list) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
+            calls.append(self.path)
             self.send_response(200 if self.path == "/api/status" else 404)
-            self.end_headers()
-
-        def do_POST(self):  # noqa: N802
-            calls.append((self.path, self.headers.get("X-API-Key")))
-            self.send_response(restart_code)
             self.end_headers()
 
         def log_message(self, *args):
@@ -277,63 +287,111 @@ def _server(port: int, calls: list, restart_code: int = 200) -> ThreadingHTTPSer
     return srv
 
 
-def _env_file(tmp_path: Path, port: int, key: str | None = "gizli") -> Path:
+def _fake_watchdog(mig, monkeypatch, src: Path, stops: bool = True) -> list[str]:
+    """JunboBotWatchdog gibi: taze bakim bayragi varken servis STOPPED, yokken RUNNING ve API acik."""
+    flag = src.parent / mig.MAINT_NAME
+    seen: list[str] = []
+
+    def state() -> str:
+        value = "1  STOPPED" if stops and flag.exists() else "4  RUNNING"
+        seen.append(value)
+        return value
+
+    monkeypatch.setattr(mig, "_bot_state", state)
+    monkeypatch.setattr(mig, "_net_stop", lambda: seen.append("net stop"))
+    monkeypatch.setattr(mig, "_status_ok", lambda base: not flag.exists())
+    return seen
+
+
+def test_bot_is_stopped_during_the_copy_and_started_after(mig, layout, monkeypatch):
+    src, dest, offsite, env, args = layout
+    args.remove("--no-restart")
+    seen = _fake_watchdog(mig, monkeypatch, src)
+    flag = src.parent / mig.MAINT_NAME
+    during = []
+    real_move = mig.move_groups
+
+    def move(*a, **kw):
+        during.append((flag.exists(), mig._bot_state()))
+        return real_move(*a, **kw)
+
+    monkeypatch.setattr(mig, "move_groups", move)
+
+    assert mig.main(args) == 0
+
+    assert during == [(True, "1  STOPPED")], "kopya bot dururken yapilmali"
+    assert not flag.exists(), "bayrak kalkmali: bekci botu geri acar"
+    assert "net stop" in seen
+    assert _names(src) == STAYS
+    assert _names(dest) == MOVED
+    assert env.read_bytes().decode().endswith(f"JUNBO_BACKUP_DIR={dest}\r\n")
+
+
+def test_bot_that_does_not_stop_changes_nothing(mig, layout, monkeypatch):
+    src, dest, offsite, env, args = layout
+    args.remove("--no-restart")
+    env_before = env.read_bytes()
+    _fake_watchdog(mig, monkeypatch, src, stops=False)
+    monkeypatch.setattr(mig, "STOP_WAIT_S", 0)
+
+    assert mig.main(args) == 1
+
+    assert _names(src) == set(SRC_FILES)
+    assert _names(offsite) == set(OFFSITE_FILES)
+    assert env.read_bytes() == env_before
+    assert not (src.parent / mig.MAINT_NAME).exists()
+
+
+def test_bot_is_started_again_when_the_move_crashes(mig, layout, monkeypatch):
+    src, dest, offsite, env, args = layout
+    args.remove("--no-restart")
+    _fake_watchdog(mig, monkeypatch, src)
+
+    def boom(*a, **kw):
+        raise RuntimeError("beklenmeyen hata")
+
+    monkeypatch.setattr(mig, "move_groups", boom)
+
+    with pytest.raises(RuntimeError):
+        mig.main(args)
+
+    assert not (src.parent / mig.MAINT_NAME).exists(), "bot her durumda geri acilmali"
+    assert _names(src) & MOVED == MOVED, "tasinmamis orijinaller yerinde"
+
+
+def test_start_bot_waits_for_the_api(mig, tmp_path, monkeypatch):
+    monkeypatch.setattr(mig, "_status_ok", lambda base: True)
+    flag = mig.MoveLock(tmp_path, mig.MAINT_NAME)
+    assert flag.acquire()
     env = tmp_path / ".env"
-    env.write_text(f"PORT={port}\n" + (f"JUNBO_API_KEY={key}\n" if key else ""), encoding="utf-8")
-    return env
+    env.write_text("PORT=8093\n", encoding="utf-8")
+
+    assert mig._start_bot(flag, env) == "bot yeniden basladi, API yanit veriyor"
+    assert not flag.path.exists()
 
 
-def test_restart_when_bot_not_running(mig, tmp_path):
-    assert "calismiyor" in mig._restart_bot(_env_file(tmp_path, _free_port()))
+def test_start_bot_reports_when_the_api_stays_down(mig, tmp_path, monkeypatch):
+    monkeypatch.setattr(mig, "_status_ok", lambda base: False)
+    monkeypatch.setattr(mig, "UP_WAIT_S", 0)
+    flag = mig.MoveLock(tmp_path, mig.MAINT_NAME)
+    assert flag.acquire()
+    env = tmp_path / ".env"
+    env.write_text("PORT=8093\n", encoding="utf-8")
+
+    assert "geri gelmedi" in mig._start_bot(flag, env)
+    assert not flag.path.exists()
 
 
-def test_restart_without_key_asks_for_service_restart(mig, tmp_path):
+def test_status_ok_talks_to_the_local_api(tmp_path):
+    """_status_ok (gercek fonksiyon): yerel sahte sunucu acikken True, kapaliyken False."""
+    spec = importlib.util.spec_from_file_location(_MOD_NAME + "_real", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
     port, calls = _free_port(), []
     srv = _server(port, calls)
     try:
-        msg = mig._restart_bot(_env_file(tmp_path, port, key=None))
+        assert mod._status_ok(f"http://127.0.0.1:{port}") is True
     finally:
         srv.shutdown()
         srv.server_close()
-    assert "Restart-Service JunboBot" in msg
-    assert calls == []
-
-
-def test_restart_with_wrong_key(mig, tmp_path):
-    port, calls = _free_port(), []
-    srv = _server(port, calls, restart_code=401)
-    try:
-        msg = mig._restart_bot(_env_file(tmp_path, port))
-    finally:
-        srv.shutdown()
-        srv.server_close()
-    assert "kabul edilmedi" in msg
-    assert calls == [("/api/restart", "gizli")]
-
-
-def test_restart_waits_for_down_then_up(mig, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(mig, "DOWN_WAIT_S", 10)
-    monkeypatch.setattr(mig, "UP_WAIT_S", 20)
-    port, calls, servers = _free_port(), [], []
-    servers.append(_server(port, calls))
-
-    def bounce():  # SCM gibi: surec cikar, birkac saniye sonra yeniden acilir
-        while not calls:
-            time.sleep(0.05)
-        servers[0].shutdown()
-        servers[0].server_close()
-        time.sleep(1.5)
-        servers.append(_server(port, []))
-
-    t = threading.Thread(target=bounce, daemon=True)
-    t.start()
-    try:
-        msg = mig._restart_bot(_env_file(tmp_path, port))
-    finally:
-        t.join(10)
-        for srv in servers[1:]:
-            srv.shutdown()
-            srv.server_close()
-    assert msg == "bot yeniden basladi, API yanit veriyor"
-    assert calls == [("/api/restart", "gizli")]
-    assert "gizli" not in capsys.readouterr().out
+    assert mod._status_ok(f"http://127.0.0.1:{_free_port()}") is False

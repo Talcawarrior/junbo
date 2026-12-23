@@ -7,16 +7,19 @@ tasinacak". Harici D: (JUNBO_BACKUP_DIR) yokken yedekler C:'ye
 scripts/sync_backups.py). Ilk tasima (scripts/migrate_backups_to_d.py) ayni
 `move_groups`'u kullanir.
 
-Tasima: kopya `<ad>.partial` -> boyut kontrolu -> yeniden adlandirma -> kaynagi
-sil. Yarida kalan kopya sonraki turda bastan yapilir; hedefte ayni boyutta tam
-kopya varsa yalniz kaynak silinir. Bir yedek yan dosyalariyla (-wal, -shm,
--journal, .salt) birlikte tasinir; birinin son RECENT_S saniyede degismesi
-(suren bir yedek) o turda grubu atlatir. Ayni anda iki tasima olmasin diye
-kaynak klasorde kilit dosyasi tutulur.
+Tasima: kopya `<ad>.partial` (diske yazdirilir, fsync) -> tekrar okunur ve
+SHA-256'si orijinalinkiyle karsilastirilir -> yeniden adlandirma -> orijinal
+ancak AYNIYSA ve kopya sirasinda degismediyse silinir (2026-12-23 kullanici:
+"orijinal ve kopyayi karsilastir OK se orijinali sil"). Yarida kalan kopya
+sonraki turda bastan yapilir; hedefte ayni boyutta kopya varsa once karsilastirilir.
+Bir yedek yan dosyalariyla (-wal, -shm, -journal, .salt) birlikte tasinir;
+birinin son RECENT_S saniyede degismesi (suren bir yedek) o turda grubu atlatir.
+Ayni anda iki tasima olmasin diye kaynak klasorde kilit dosyasi tutulur.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import threading
@@ -84,10 +87,14 @@ def split_recent(paths, now: float | None = None) -> tuple[list[Path], list[Path
 
 
 class MoveLock:
-    """O_EXCL lock file in the source directory; stale after LOCK_STALE_S without a touch."""
+    """O_EXCL lock file in the source directory; stale after LOCK_STALE_S without a touch.
 
-    def __init__(self, directory: Path):
-        self.path = Path(directory) / LOCK_NAME
+    2026-12-23: the same mechanics hold the bot maintenance flag
+    (name=".bot_maintenance", scripts/bot_watchdog.py MAINT_FLAG).
+    """
+
+    def __init__(self, directory: Path, name: str = LOCK_NAME):
+        self.path = Path(directory) / name
         self.held = False
         self._stop: threading.Event | None = None
 
@@ -146,26 +153,85 @@ class MoveResult:
     def __init__(self) -> None:
         self.moved_files = 0
         self.moved_bytes = 0
+        self.verified_files = 0  # kopyasi orijinalle SHA-256 ile ayni cikan dosyalar
         self.errors: list[str] = []
         self.skipped_recent: list[Path] = []
-        self.stopped = False  # kopya hatasi ya da hedefte yer yok
+        self.stopped = False  # kopya hatasi, kopya orijinalle ayni degil ya da hedefte yer yok
         self.out_of_time = False  # sure doldu: kalanlar sonraki turda
 
 
-def _copy_with_progress(src: Path, dst: Path, size: int, log) -> None:
-    done, start, last = 0, time.time(), time.time()
+class _Progress:
+    def __init__(self, log, what: str, size: int):
+        self.log, self.what, self.size = log, what, size
+        self.done, self.start, self.last = 0, time.time(), time.time()
+
+    def add(self, n: int) -> None:
+        self.done += n
+        if self.log and self.size and time.time() - self.last >= 10:
+            self.last = time.time()
+            rate = self.done / max(self.last - self.start, 1e-6) / 1e6
+            self.log(f"      {self.what} %{self.done * 100 // self.size} ({rate:.0f} MB/sn)")
+
+
+def _copy_with_progress(src: Path, dst: Path, size: int, log) -> str:
+    """Copy src to dst, flush it to the disk and return the SHA-256 of the bytes copied."""
+    h = hashlib.sha256()
+    prog = _Progress(log, "kopya", size)
     with open(src, "rb") as fin, open(dst, "wb") as fout:
         while True:
             buf = fin.read(CHUNK)
             if not buf:
                 break
+            h.update(buf)
             fout.write(buf)
-            done += len(buf)
-            if time.time() - last >= 10:
-                last = time.time()
-                if log and size:
-                    log(f"      %{done * 100 // size} ({done / max(last - start, 1e-6) / 1e6:.0f} MB/sn)")
+            prog.add(len(buf))
+        fout.flush()
+        os.fsync(fout.fileno())
     shutil.copystat(src, dst)
+    return h.hexdigest()
+
+
+def _sha256_of(path: Path, size: int = 0, log=None) -> str:
+    """SHA-256 of a file (read back from the disk)."""
+    h = hashlib.sha256()
+    prog = _Progress(log, "karsilastirma", size)
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(CHUNK)
+            if not buf:
+                break
+            h.update(buf)
+            prog.add(len(buf))
+    return h.hexdigest()
+
+
+def _changed(path: Path, before: os.stat_result) -> bool:
+    try:
+        now = path.stat()
+    except FileNotFoundError:
+        return False  # silindi: silinecek bir sey kalmadi
+    return (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns)
+
+
+def _copy_verified(p: Path, size: int, dest: Path, log) -> None:
+    """Make dest/p.name a verified copy of p (SHA-256 equal). Raises OSError."""
+    target = dest / p.name
+    if already_there(p, dest) and _sha256_of(target, size, log) == _sha256_of(p):
+        return  # onceki kosudan kalan tam ve ayni kopya
+    tmp = target.with_name(target.name + ".partial")
+    try:
+        src_hash = _copy_with_progress(p, tmp, size, log)
+        if tmp.stat().st_size != size:
+            raise OSError("kopya boyutu orijinalle ayni degil")
+        if _sha256_of(tmp, size, log) != src_hash:
+            raise OSError("kopya orijinalle ayni degil (SHA-256)")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def already_there(path: Path, dest: Path) -> bool:
@@ -176,9 +242,11 @@ def already_there(path: Path, dest: Path) -> bool:
 def move_groups(paths, dest: Path, log=print, budget_s: float | None = None) -> MoveResult:
     """Move backup files into dest, each backup together with its sidecars.
 
-    A backup's source files are deleted only after all of its files are on
-    the destination. Stops at the first copy error (destination full or
-    unplugged) and before a backup that would leave less than MIN_FREE_AFTER
+    Each copy is read back and compared with its original (SHA-256). A
+    backup's original files are deleted only after all of its files are on
+    the destination, identical, and the originals did not change meanwhile.
+    Stops at the first copy error or mismatch (destination full, unplugged or
+    faulty) and before a backup that would leave less than MIN_FREE_AFTER
     free on the destination. A source file that disappears meanwhile (pruned
     by the next backup) is skipped. With budget_s, no new backup is started
     once that many seconds have passed.
@@ -220,33 +288,29 @@ def move_groups(paths, dest: Path, log=print, budget_s: float | None = None) -> 
         if log:
             extra = f" (+{len(group) - 1} yan dosya)" if len(group) > 1 else ""
             log(f"  [{i}/{len(groups)}] {group[0].name}{extra}  {size / GB:.1f} GB")
-        copied: list[tuple[Path, int]] = []
+        copied: list[tuple[Path, os.stat_result]] = []
         for p in group:
             try:
-                fsize = p.stat().st_size
+                before = p.stat()
             except FileNotFoundError:
                 continue  # budandi
-            if not already_there(p, dest):
-                target = dest / p.name
-                tmp = target.with_name(target.name + ".partial")
-                try:
-                    _copy_with_progress(p, tmp, fsize, log)
-                    if tmp.stat().st_size != fsize:
-                        raise OSError("kopya boyutu kaynakla ayni degil")
-                    os.replace(tmp, target)
-                except OSError as exc:
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
-                    if not p.exists():
-                        continue  # kopya sirasinda budandi: hata degil
-                    res.errors.append(f"{p.name}: kopyalanamadi ({exc})")
-                    res.stopped = True
-                    return res
-            copied.append((p, fsize))
-        # Kaynaklar ancak yedegin tum dosyalari hedefteyken silinir.
-        for p, fsize in copied:
+            try:
+                _copy_verified(p, before.st_size, dest, log)
+            except OSError as exc:
+                if not p.exists():
+                    continue  # kopya sirasinda budandi: hata degil
+                res.errors.append(f"{p.name}: kopyalanamadi ya da kopya dogrulanamadi ({exc}); orijinal duruyor")
+                res.stopped = True
+                return res
+            res.verified_files += 1
+            copied.append((p, before))
+        # Orijinaller ancak yedegin tum dosyalari hedefte, ayni ve bu arada degismemisken silinir.
+        if any(_changed(p, before) for p, before in copied):
+            if log:
+                log(f"      {group[0].name}: orijinal kopya sirasinda degisti; silinmedi, sonraki turda")
+            res.skipped_recent.extend(p for p, _ in copied)
+            continue
+        for p, before in copied:
             try:
                 p.unlink()
             except FileNotFoundError:
@@ -255,7 +319,7 @@ def move_groups(paths, dest: Path, log=print, budget_s: float | None = None) -> 
                 res.errors.append(f"{p.name}: hedefe kopyalandi ama kaynaktan silinemedi, acik olabilir ({exc})")
                 continue
             res.moved_files += 1
-            res.moved_bytes += fsize
+            res.moved_bytes += before.st_size
     return res
 
 

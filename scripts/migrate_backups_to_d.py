@@ -12,10 +12,18 @@ Sira (yarida kalirsa yeniden calistir; yapilmis adimlar atlanir):
      - test artiklari (bot_test_*, bot_pre_reset_test_*: testlerin canli DB
        kopyalari), C: yedek klasorunde ve JUNBO_OFFSITE_DIR'da,
      - tasinacak dosyalar ve hedef diskteki bos alan.
-  4. Silinir, .env'e JUNBO_BACKUP_DIR yazilir, bot yeniden baslatilir (/api/restart).
-  5. Kalan yedekler tasinir (utils/backup_mover.move_groups): kopyala (.partial) ->
-     boyut kontrolu -> yeniden adlandir -> kaynagi sil. Son 10 dakikada degismis
-     dosyalar (suren bir yedek) atlanir.
+  4. Bot DURDURULUR (2026-12-23 kullanici: "botu durdur kopyayi yap, orijinal ve
+     kopyayi karsilastir OK se orijinali sil"): <veri>/.bot_maintenance bayragi
+     tutulur, JunboBotWatchdog (SYSTEM, dakikada bir) servisi durdurur ve bayrak
+     tazeyken baslatmaz; yonetici izni gerekmez. Bot durmazsa hicbir sey degismez.
+  5. Silinir (yeni sinirlarin disindakiler + test kopyalari), .env'e
+     JUNBO_BACKUP_DIR yazilir.
+  6. Kalan yedekler tasinir (utils/backup_mover.move_groups): kopyala (.partial,
+     fsync) -> tekrar okuyup SHA-256 ile orijinalle karsilastir -> yeniden adlandir
+     -> orijinal ancak AYNIYSA silinir. Son 10 dakikada degismis dosyalar (suren bir
+     yedek) atlanir.
+  7. Bayrak kaldirilir, bekci botu baslatir (betik cokerse bayrak 15 dk sonra
+     bayatlar ve bot yine geri gelir).
 Sonrasi (kullanici: "d her zaman takili degil, yokken c ye alinacak, varken, oraya
 tasinacak"): D: yokken yedekler yine C:'ye alinir (etiket/prefix basina 2) ve D:
 takilinca JunboDataWatchdog -> scripts/sync_backups.py onlari tasir.
@@ -49,11 +57,14 @@ TEST_LABELS = ("test", "pre_reset_test")
 SIDECARS = ("-wal", "-shm", "-journal", ".salt")
 SPACE_MARGIN = 5 * 1024**3
 LOCK_WAIT_S = 30 * 60  # bekci gorevinin tasimasi (sync_backups) bitene kadar
-DOWN_WAIT_S = 45
+MAINT_NAME = ".bot_maintenance"  # scripts/bot_watchdog.py MAINT_FLAG
+SERVICE = "JunboBot"
+STOP_WAIT_S = 5 * 60  # JunboBotWatchdog dakikada bir calisir
 UP_WAIT_S = 600
 GATE_TESTS = [
     "tests/test_backup_location.py",
     "tests/test_backup_mover.py",
+    "tests/test_bot_watchdog_maintenance.py",
     "tests/test_backup_restore.py",
     "tests/test_backup_retention.py",
     "tests/test_critical_bugs.py::TestDBProtection::test_db_backup_function_works",
@@ -257,30 +268,46 @@ def _wait_quiet(src: Path, quiet_s: int = 120, max_s: int = 900) -> None:
         _wait(quiet, max_s, "yedek bitmesi bekleniyor")
 
 
-def _restart_bot(env_path: Path) -> str:
-    """POST /api/restart (X-API-Key from .env); SCM restarts the service. Key is never printed."""
+def _bot_state() -> str:
+    """`sc query JunboBot` STATE text (RUNNING, STOPPED, ...); '' if unknown."""
+    try:
+        out = subprocess.run(["sc", "query", SERVICE], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        if "STATE" in line:
+            return line.split("STATE", 1)[1].strip()
+    return ""
+
+
+def _net_stop() -> None:
+    """Direct stop; works only from an elevated PowerShell, otherwise the watchdog does it."""
+    try:
+        subprocess.run(["net", "stop", SERVICE], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _stop_bot(flag: MoveLock) -> str | None:
+    """Hold the maintenance flag until the service is STOPPED; None on success, else the problem."""
+    if not flag.acquire():
+        return f"baska bir bakim bayragi var ({flag.path})"
+    flag.start_heartbeat()
+    _net_stop()
+    if _wait(lambda: "STOPPED" in _bot_state(), STOP_WAIT_S, "bot duruyor (JunboBotWatchdog dakikada bir bakar)"):
+        return None
+    return "bot 5 dk icinde durmadi (JunboBotWatchdog gorevi calisiyor mu? Get-ScheduledTask JunboBotWatchdog)"
+
+
+def _start_bot(flag: MoveLock, env_path: Path) -> str:
+    """Drop the maintenance flag; JunboBotWatchdog starts the service within a minute."""
     from dotenv import dotenv_values
 
-    env = dotenv_values(env_path)
-    base = _api_base(env)
-    if not _status_ok(base):
-        return "bot calismiyor (API yanit vermedi); servis basladiginda yeni ayari okur"
-    key = (env.get("JUNBO_API_KEY") or "").strip()
-    if not key:
-        return "ATLANDI: .env'de JUNBO_API_KEY yok. Yonetici PowerShell'de: Restart-Service JunboBot"
-    req = urllib.request.Request(base + "/api/restart", data=b"", method="POST", headers={"X-API-Key": key})
-    try:
-        _OPENER.open(req, timeout=15).close()
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return "ATLANDI: API anahtari kabul edilmedi. Yonetici PowerShell'de: Restart-Service JunboBot"
-    except (urllib.error.URLError, OSError):
-        pass  # surec yanit vermeden cikti: beklenen
-    if not _wait(lambda: not _status_ok(base), DOWN_WAIT_S):
-        return "UYARI: bot kapanmadi. Yonetici PowerShell'de: Restart-Service JunboBot"
-    if not _wait(lambda: _status_ok(base), UP_WAIT_S, "bot aciliyor (acilis yedegi aliniyor olabilir)"):
-        return "UYARI: bot 10 dk icinde geri gelmedi. Durum: Get-Service JunboBot"
-    return "bot yeniden basladi, API yanit veriyor"
+    flag.release()
+    base = _api_base(dotenv_values(env_path))
+    if _wait(lambda: _status_ok(base), UP_WAIT_S, "bot aciliyor (acilis yedegi aliniyor olabilir)"):
+        return "bot yeniden basladi, API yanit veriyor"
+    return "UYARI: bot 10 dk icinde geri gelmedi. Durum: Get-Service JunboBot"
 
 
 def _run_gate_tests() -> bool:
@@ -302,7 +329,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dest", default=DEFAULT_DEST, help="yeni yedek klasoru")
     ap.add_argument("--env", default=str(ROOT / ".env"), help=".env dosyasi")
     ap.add_argument("--yes", action="store_true", help="onay sorma")
-    ap.add_argument("--no-restart", action="store_true", help="botu yeniden baslatma")
+    ap.add_argument("--no-restart", action="store_true", help="botu durdurma/baslatma (test)")
     ap.add_argument("--skip-tests", action="store_true", help="yedek testlerini calistirma")
     args = ap.parse_args(argv)
     src, dest, env_path = Path(args.src), Path(args.dest), Path(args.env)
@@ -377,7 +404,28 @@ def _plan_and_run(args, src: Path, dest: Path, env_path: Path, offsite: Path | N
         print("Vazgecildi: hicbir sey degismedi.")
         return 0
 
-    # 4. Sil, .env, yeniden baslat
+    # 4. Botu durdur
+    if args.no_restart:
+        return _apply(plan, src, dest, env_path, need, lambda: "atlandi (--no-restart)")
+    print("\nBot durduruluyor...", flush=True)
+    _wait_quiet(src)
+    flag = MoveLock(Path(get_data_dir()), MAINT_NAME)
+    problem = _stop_bot(flag)
+    if problem:
+        flag.release()
+        print(f"HATA: {problem}. Hicbir sey degismedi; bot calismaya devam ediyor.")
+        return 1
+    print("Bot durdu.", flush=True)
+    try:
+        return _apply(plan, src, dest, env_path, need, lambda: _start_bot(flag, env_path))
+    finally:
+        if flag.held:  # hata ya da Ctrl+C: bot her durumda geri gelsin
+            print("Bot baslatiliyor...", flush=True)
+            print(f"Bot: {_start_bot(flag, env_path)}", flush=True)
+
+
+def _apply(plan: Plan, src: Path, dest: Path, env_path: Path, need: int, start_bot) -> int:
+    # 5. Sil, .env
     c_free_before = _free_bytes(src)
     freed_local, errors = _delete(plan.local_victims)
     freed_off, errors_off = _delete(plan.offsite_victims)
@@ -393,22 +441,22 @@ def _plan_and_run(args, src: Path, dest: Path, env_path: Path, offsite: Path | N
     if dotenv_values(env_path).get(ENV_KEY) != str(dest):
         print("HATA: .env geri okunurken deger farkli cikti. Tasima yapilmadi; ciktiyi Claude'a gonder.")
         return 1
-    if args.no_restart:
-        restart = "atlandi (--no-restart)"
-    else:
-        print("Bot yeniden baslatiliyor...", flush=True)
-        _wait_quiet(src)
-        restart = _restart_bot(env_path)
-    print(f"Bot: {restart}")
 
-    # 5. Tasi
+    # 6. Kopyala, karsilastir, ayniysa orijinali sil
     print(f"\nTasiniyor: {len(plan.moves)} dosya, {_gb(_size(p for p in plan.moves if p.exists()))}", flush=True)
+    print("  (her kopya tekrar okunup SHA-256 ile orijinalle karsilastirilir; ayniysa orijinal silinir)", flush=True)
     res = move_groups(plan.moves, dest, log=lambda msg: print(msg, flush=True))
     errors += res.errors
     skipped = [p for p in plan.recent + res.skipped_recent if p.exists()]
 
+    # 7. Botu baslat
+    print("\nBot baslatiliyor...", flush=True)
+    restart = start_bot()
+    print(f"Bot: {restart}", flush=True)
+
     # Ozet
     print("\nOZET")
+    print(f"  Karsilastirma       : {res.verified_files} dosya orijinaliyle ayni (SHA-256)")
     print(f"  C:'de bosalan       : {_gb(freed_local + res.moved_bytes)}")
     print(f"  C: bos alan         : {_gb(_free_bytes(src))} (once {_gb(c_free_before)})")
     print(f"  Hedef disk bos alan : {_gb(_free_bytes(dest))}")
